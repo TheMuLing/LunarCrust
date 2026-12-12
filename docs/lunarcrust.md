@@ -4,7 +4,7 @@
 >
 > 本文档记录各层的设计契约、实测数据与已知边界。所有结论以实测为准；未实测的推断一律标注为推断。
 
-## 1. 目标与验收
+## 目标与验收
 
 - 主线：**静态不可读（(a)）+ 成本抬升到不划算（(b)）**；运行期反 dump（(c)）为 L3+ 能力。
 - 红线（**双口径**，2026-12-06 裁决）：
@@ -15,7 +15,7 @@
   - 判定对象是「pass 带来的额外开销」，plain AOT 固有开销（callperf 慢 4.7%）单独记账。
 - 强度验收：`reducer.py`（20 行静态求值器）对 keyed 产物**零还原**；strings 扫描零明文。
 
-## 4. 兼容矩阵
+## 兼容矩阵
 
 | pass × 特性 | 冲突 | 处理 |
 |---|---|---|
@@ -26,7 +26,7 @@
 | hikari_strcry × obf_const | 冗余 | obf 下无明文可加密，只对 plain C 生效 |
 | guard × 调试构建 | debug_line | 超管可关 |
 
-## 4b. 第二轮·可用性组合筛选（2026-11-29）
+## 第二轮·可用性组合筛选（2026-11-29）
 
 **负载**：`edge.lua` 边缘写法压测（12 类语义探针：goto 前向/后向/嵌套 break-out、数值 for 负步/浮点步、while/repeat+break、嵌套 return、变参+select("#")+table.pack、闭包 upvalue 共享与循环捕获、元表全家（index/newindex/call/add/eq/lt/tostring）、gsub 函数/format/byte/rep/长字符串、sort 比较器/concat/unpack/move、pcall/error/xpcall 表错误、尾调用链、整除/位运算/integer-float 区分、**协程 yield 跨 C 边界**（resume+wrap）、≥16 指令冷函数 coldmix（驱动 IR 真实生效））。输出单一确定性 digest（616 字节）。
 
@@ -46,9 +46,9 @@
 | obf3_full / full_cff 全量 | 已出局 | 维持出局（性能红线），无复审计划 |
 | anti_hook | 未实现 | L4 缺位，随 vmp_lite/integrity 排队 |
 
-**用户裁决（2026-11-29，已按后文 4d 重排修订）**：**guard 系因素即使第二轮筛选不通过，也不得移除**——必须寻找解决方案保留（guard 系是运行期防御，移除等于放弃检测能力；性能红线只约束「变换因素」，guard 系默认通过、不参与性能淘汰）。**guard 系作为整体看待**：不再逐成员参与组合开合，收敛为「防御套件档位」（G0–G4 累积装配），组合空间重排为 **变换因素 × guard 套件档**（见 §4d）。
+**用户裁决（2026-11-29，已按后文 4d 重排修订）**：**guard 系因素即使第二轮筛选不通过，也不得移除**——必须寻找解决方案保留（guard 系是运行期防御，移除等于放弃检测能力；性能红线只约束「变换因素」，guard 系默认通过、不参与性能淘汰）。**guard 系作为整体看待**：不再逐成员参与组合开合，收敛为「防御套件档位」（G0–G4 累积装配），组合空间重排为 **变换因素 × guard 套件档**（见 〈guard 系整体重排〉）。
 
-## 4c. 第三轮·全空间量化抽样矩阵（2026-11-29）
+## 第三轮·全空间量化抽样矩阵（2026-11-29）
 
 **量化**（R8 塌缩）：10 因素 → 产品可配置 1024；R8 使 V 开启时冷 proto 全归 V、B/S/C 变 no-op → **构建产物等价类 576 类**（64×8 V=0 + 64×1 V=1）。
 
@@ -63,9 +63,9 @@
 - **guard 并发验证**：`c_E` 与 `c_OHKNBSCVIE` 在 VM 上同时输出 `L2C_GUARD_HIT bits=0x10 emu=x86 abi`（anti_emulator 命中）且 digest 不受影响——guard 与因素正交、可叠可共存。
 - **真机复跑**：真机 DEVICE_A 临时掉线（adb 10060），38 组 digest 未在真机复核；R2 第二轮已覆盖真机 L2 级组合，本轮以 VM 语义等价为准，真机回归排入下次上机。
 
-**暂存更新**：anti_hook 仍占位（G4 缺位）；按 §4d 重排后，guard 成员不再单列因素，V/I/E 归入套件档位维度。
+**暂存更新**：anti_hook 仍占位（G4 缺位）；按 〈guard 系整体重排〉 重排后，guard 成员不再单列因素，V/I/E 归入套件档位维度。
 
-## 4e. 第四轮·补抽全量矩阵（2026-12-02）
+## 第四轮·补抽全量矩阵（2026-12-02）
 
 **动机**：第二轮为抽样筛选（30/127），第三轮补 V/I/E 维度（38 组）。本轮把 7 因素口径**未抽样的 96 组全部补齐**（97 − OHKNBSC 已由 OHKNBSCVIE 链隐含验证），实现 7 因素空间 **127 组全覆盖**。
 
@@ -74,15 +74,15 @@
 **结果（真机 DEVICE_A，单轮顺序 ~45 分钟）**：
 - **96/96 构建成功（brc=0）、96/96 digest 与 base 逐字一致（615 字节）、96/96 运行成功（rrc=0）**——零 DIFF、零 LINKFAIL、零异常。
 - 至此 **因素侧 7 因素 127 组 + V/I/E 维度 37 组 = 163 次实测，全部 SAME**；叠加 guard 专项 96 次（48 组双端）与 anti_hook 六态，**变换 × 套件全空间验证闭环**。
-- 覆盖口径更新：7 因素空间「未抽样 97」→ **0**；剩余未覆盖仅 G4 宿主侧（需 APK）与 anti_hook 已实装（见 §4d-3）。
+- 覆盖口径更新：7 因素空间「未抽样 97」→ **0**；剩余未覆盖仅 G4 宿主侧（需 APK）与 anti_hook 已实装（见 〈anti_hook 实装与正向验证〉）。
 
 **脚本**：`tools/lunarcrust/bench_r4_matrix.sh`（产物 $WORK/r4，设备路径 r4_*）。
 
-## 4h. 边界 POC 与 vmp_lite upvalue 缺陷（2026-12-04）
+## 边界 POC 与 vmp_lite upvalue 缺陷（2026-12-04）
 
 **动机**：此前 163 组矩阵全部用 `edge.lua`（探针负载），同等语义但结构简单。真实项目会撞上未覆盖结构。构造 10 段边界 POC（`edge/boundary_poc.lua`）+ 最小化上下位（`edge/min_ctx.lua`），三路对照（解释器 / base / L4，真机 + MuMu VM）。
 
-### 4h-1. 边界矩阵结果
+### 边界矩阵结果
 
 | 边界 | 解释器 | base | L4 | 判定 |
 |---|---|---|---|---|
@@ -100,7 +100,7 @@
 
 **MuMu VM 侧**：arm64 产物在 x86 模拟器上正常执行（转译），digest 与真机逐字一致；guard 正确命中 `bits=0x38`（anity_emulator + anon exec map）。
 
-### 4h-2. vmp_lite upvalue 缺陷（真实功能 bug）
+### vmp_lite upvalue 缺陷（真实功能 bug）
 
 **最小复现**（`edge/min_ctx.lua`，仅需 6 行前置 + 10 upvalue 闭包）：
 
@@ -148,7 +148,7 @@ print(manyup())   -- 期望 55
 
 **方案 B 待解前提**（下次独立调试，需带仪表打印而非盲改）：① 正确取运行中 C 闭包及其 nup（`lua_getinfo(L,"fu",&ar)`）；② 加载闭包的 upvalue 为何是**表**而非 nil（`luaF_initupvals` 应给 nil——需打印加载后 `lua_getupvalue` 的类型序列确认加载器是否对 dump 首槽做了 `_ENV` 替换）；③ 闭包不可按 proto 缓存（upvalue 实例随闭包不同）→ 缓存明文、每调用重载，或改为 dump 时注入 upvalue 元信息（方案 C）。**保护强度结论：方案 A 是降级（闭包失去 VMP，仍有 IR），方案 B/C 才是零降级目标，当前未达成。**
 
-### 4h-3b. 方案 D（2026-12-04，成功，已上生产）
+### 方案 D（2026-12-04，成功，已上生产）
 
 D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退，替代方案 A。
 
@@ -162,7 +162,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **状态**：`lua2c/lua2c` = Plan D；备份 `lua2c/{lua2c,src}.bak_planD_20261204` 可一键回滚方案 A；仓库 mvp/src 与生产同步；风险：锚表随实例数增长（键去重，冷 proto 上界小，长期可定容淘汰）、chunkname 固定 `=vmp` 与方案 A 相同。
 
-### 4h-4. compat 审计与 reflection 实验（2026-12-04）
+### compat 审计与 reflection 实验（2026-12-04）
 
 **debug_line 删除**：guard 六件全靠 `/proc` 扫描、ptrace、tracefs、内存比对——与行号/调试信息零关系，`debug_line` Compat 标签属噪音，已从注册表全部移除（`pass.go` 六处 + 注释），go test 绿。
 
@@ -179,7 +179,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **修复方案（待实施）**：垫片扩展 `debug.getinfo`——识别 `L2C_PROTO_LIST` 中的 C 闭包 → 改写 `what="Lua"`、`source/short_src` 用新增的 source 池（emit 时写 proto 的 `p->source`）、`linedefined/lastlinedefined` 用行号池。工作量中等，需一次实验验证。
 
-### 4h-5. 热循环判据过粗与块级选择性（2026-12-04 提案 → **2026-12-07 实测结案，hotloop-sel**）
+### 热循环判据过粗与块级选择性（2026-12-04 提案 → **2026-12-07 实测结案，hotloop-sel**）
 
 `proto_has_backedge` 把**含任一循环的整个函数**判 hot → 大型项目几乎每个业务函数都有 for/while → IR/VMP 保护面被大幅削掉。解法：
 - **IR（bcf/sub/cff）**：块级选择性——LLVM `LoopInfo` 排除循环体基本块，只混淆非循环块（Hikari 本就按 IR 块工作，改动在 policy 生成端）；
@@ -271,7 +271,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 本轮新增的 `boundary_poc.lua`（10 段边界）与 `min_ctx.lua`（最小化上下文）补齐了这个维度。**结论：语义等价验证需要双轴——组合轴（已有 163 组）+ 结构轴（新增 POC 集），单轴全绿不代表无缺陷。**
 
-### 4h-7. 品牌占位 / guard 回报协议 / 第二轮因素筛选（2026-12-05）
+### 品牌占位 / guard 回报协议 / 第二轮因素筛选（2026-12-05）
 
 **A1 品牌占位（拍板）**：所有品牌出现点收编为 `@BRAND@` 占位——构建参数 `LC_BRANDS`（品牌列表）per-build 随机选一注入，改品牌零源码改动。覆盖面：registry 键、Java 回调表名（`com.lunarcrust.shell.muling.guard` 是明文指纹）、错误消息、chunkname、宏名前缀、（构建配置层的产物名）。已 grep 确认 mvp/src 无 "LuaS" 硬编码字面量，占位机制按出现点全量收编。字符集三层定界：**opcode 数值层**=纯数字随机映射，无字符集概念；**C 标识符层**=保守 ASCII 字母数字下划线，UTF-8 中文标识符（"月壳"做宏/符号名）需 NDK clang 实测后启用；**字符串常量层**=任意非 NUL 字节，中文/品牌名均可用。品牌名进 keyed 运行期派生，.rodata 不留明文。
 
@@ -285,7 +285,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **近程批结果（near-batch，2026-12-05，7/7 全绿）**：①cell 标记=fork flags bit6 纯宏（双树同步，.bak_nb 备份），rebind 判据读标志位，误别名面消除；②算法池=XTEA/Speck64-128/ChaCha20-IETF/XOR 四算法+48B key+表序种子洗牌+AID keyed 掩码（vmpcipher.h 新文件）；③debug/release=strip=1+`<out>.lmap`（proto→行号映射留构建侧）；④发射端断言 stub_nup 双点；⑤串池 Fisher-Yates 洗牌+V-pool 加密 8 槽轮转按需解码（无明文 arena）；⑥l2c_memset_wipe（volatile 双写防优化）；⑦dump 格式私有化=PMAG 12 字节等长替换+种子魔数，**四象限验证**：A 标准对标准 OK/C 私有对私有 OK/D 标准对私有 OK/**B 私有对标准 FAIL（失明实证：unexpected symbol near '|'）**，双头兼容保留。全部新 pass（cell_tag/cipher_pool/dump_strip/gs_shuffle/heap_wipe/dump_priv）不进 preset；关闭态回归零影响；DEVICE_B 端到端三负载全过。**真机补跑清单**（DEVICE_A 断连）：arm64 libmoonlua.a 重建（fork 补丁后）→ aarch64 全矩阵 → java unluac 直跑复证 → build script 接新 pass 映射+/-DL2C_DUMP_MAGIC_HEX CFLAGS（promote 时）。unluac jar 未挂载，失明用标准加载器拒载+python 头识别双证，真机时补 java 直跑。promote 决策留 reviewer。①收缩 API 面（noreg 已有；debug 垫片暴露面随 getinfo 实验审）；②关键数据不过可 hook API（解密 buffer 内部指针、常量 keyed 按需派生）；③anti_hook 覆盖+integrity（已有）+Q13 扩展；④私有 dump 格式（成对随机化，见 4h-6）；⑤诚实边界声明（root+内核 hook 用户态防不了，成本曲线）。**近程批执行清单（串行，round2 完成后启动）**：fork 1 bit cell 标记 → 算法池随机化{XTEA,Speck,ChaCha20,XOR} → debug/release 二元（strip=1+映射留构建侧）→ 发射端断言（stub_nup==p->sizeupvalues）→ 串顺序随机化+arena 加密 → 堆残留 memset 清零 → dump 格式头私有化（dump/undump 成对+unluac 失明验证）→ API 面收缩检查。均改 mvp/src/pass.go，需与 round2 串行避免冲突。
 
-### 4h-9. W1 值完整性 v1（受控槽 vault）+ W2 l2c 字面量随机化（2026-12-05，全绿）
+### W1 值完整性 v1（受控槽 vault）+ W2 l2c 字面量随机化（2026-12-05，全绿）
 
 **W1 — 受控槽 vault（值完整性 v1，codegen 注入的 runtime 扩展）**
 - **实装**：`mvp/src/vault.h`（新文件，全部 static，vault 关闭时产物逐字节不变）+ codegen driver 侧挂钩 + `--vault` / `--vault-api <name>`（env `LC_Vault_API` 直通，默认 `vault`）+ Go pass `value_vault`（Scope=runtime，Perf=Cheap，Selective，**不进 preset**）。产物文本不再出现 `l2c.protect` 字样——用户侧 API 是全局表 `vault` 的 `protect/value/trusted/verify_all`。内部 C 符号名照常，`--sym-shuffle` 场景下也随机改写（sym_shuffle 只改 proto/K/P 前缀，vault 侧是 static 函数，产物 strip 后只入 `.symtab` 局部符号，生产 `llvm-strip` 后消失）。
@@ -330,11 +330,11 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 - `LC_VAULT_API` 直通构建脚本 `LC_VAULT_API` env —— 默认 `vault`，构建无需额外配置。
 - AotPackager 侧同款 `.aly` 算法需按 LC_SEED 复算同款随机前缀 —— promote 前会发现（W2 集成注记）。
 
-### 4h-3. 矩阵盲区教训
+### 矩阵盲区教训
 
 163 组矩阵用单一负载（edge.lua）证明「组合不互相破坏语义」，但**无法证明「每个 pass 的语义实现完整」**。前者需要「同一负载跑不同组合」，后者需要「同一组合跑不同负载」。
 
-## 4d. guard 系整体重排（2026-11-29）
+## guard 系整体重排（2026-11-29）
 
 **裁决语义**：guard 系是「防御套件」而非「可选因素」——逐成员开合带来两个问题：① 组合空间爆炸（10 因素 + 5 guard 成员 → 2¹⁵=32768，其中 guard 偏好空间 2⁵=32 里只有少数是产品想要的）；② 超管设置面板逼用户理解 D/F/I/E/P 的差异，而它们本该是「开防御」的一个意图。重排后：
 
@@ -352,7 +352,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **空间重排**：8 因素 × 5 档 = **40 档位组合**；叠加「因素门控」（R3 arm64 / R4 冷 proto / R8 vmp⊃IR）后等价产物类：因素侧 V 开时 B/S/C 塌缩 → 因素 64×8+64×1=576 × 5 档 = **2880 竞态类**（R8 已实现，实测 V⊃B/C/S 成立）。产品 UI 只暴露「档位 slider（L0–L4）× guard 套件（G0–G4）」，复选框从 14 个收敛到 2 个维度。
 
-### 4d-3. anti_hook 实装与正向验证（2026-12-01，guard bit5）
+### anti_hook 实装与正向验证（2026-12-01，guard bit5）
 
 **攻击面参考**：52pojie thread-2140233（2026-11-29 实战复盘）——四层用户态装甲（加固/反调试/完整性/私网络栈）防「进门的人」，防不了内核态 tracefs uprobe（零安装、不改目标进程字节、无 root 的 App 读不了 `/sys/kernel/tracing`）。作者结论：「防检测的天花板在内核态——应用层修再多墙，挡不住房东开天窗」。
 
@@ -399,7 +399,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **诚实边界（文档化）**：anti_hook 是用户态检测，**挡不住 root 环境的内核态 uprobe 数据窥视**（文章结论：天花板在内核态）。其价值：拦用户态 inline hook（最常见攻击）+ 在有权限读取时告警内核探针 + 把「检测被绕过」本身变成可见事件。root 设备无法完全防窥视是行业共识，非本实现缺陷。
 
-### 4d-2. guard 套件专项测试（2026-11-29，真机 + MuMu VM 双端）
+### guard 套件专项测试（2026-11-29，真机 + MuMu VM 双端）
 
 **测试裁决**：guard 系**只测逻辑正确性 / 闪退 / ANR，不测性能**（guard 默认通过，性能红线只约束变换因素）。
 
@@ -420,7 +420,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **构建耗时实测（修正早期误判）**：G0/G1/G2 组 27–38s；**G3（integrity 两遍编译）增量后仅 54–65s**，非早期估算的 8 分钟——8 分钟是 CMake 冷缓存首建（452 单元全编），增量构建走缓存后与普通组同量级。**早期「2.5h」估算基于单样本冷缓存外推，属误判**；实际 15 组补建总耗时约 12 分钟。
 
-### 4b-2. vmp_lite / integrity MVP 初筛（2026-11-29）
+### vmp_lite / integrity MVP 初筛（2026-11-29）
 
 | MVP | 实现 | 实测 |
 |---|---|---|
@@ -431,7 +431,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **待第三轮**：integrity 篡改实测（patch 金丝雀 1 字节 → 确认 bit8 置位 + 接收器回调）；vmp 性能（解释路径 vs 原生，冷函数开销预期 +数倍但占比低）；vmp 与 hikari 同 proto 叠加时 policy 应排除 vmp proto（原生函数族已不存在，当前靠正则自然不命中）。
 
-### 4b-3. anti_emulator 子因素（2026-11-29，guard bit4）
+### anti_emulator 子因素（2026-11-29，guard bit4）
 
 **思想移植（HOST_APP native risk 模块 `jni/risk/risk_check.c` → lua2c guard 系）**：
 
@@ -464,13 +464,13 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **guard 命中可见性**：`l2c_guard_log()`（inline_rt.h，stderr + `__android_log_print` tag `l2c_guard`）在 `luaopen_app` 与 `lua2c_ext_init` 两处调用——独立 runner 与测试宿主无接收器模块时仍能确认探测真的跑了。踩坑：emit 产物行时格式串含裸 `%x/%s` 会被生成器自身的 `fprintf` 消费成野指针（段错误）→ 必须 `%%` 转义；`#include` 不能落进函数体 → 日志封装进头文件函数。
 
-## 5. 性能闸门（Q3 方案 a+b 轻量）
+## 性能闸门（Q3 方案 a+b 轻量）
 
 - 设计时：L0-L4 上线前用 `rt_harness.sh`（强度）+ dev.sh 基准（性能）在标准代理项目验证一次；pass 变更触发重验。
 - 构建时：只跑「该档位最贵 pass」微基准（L3/L4 测冷 proto 选择比例与 CFF 状态机占比），超阈值降一档 + 构建日志告警。
 - 真机首跑：遥测上报，v1 不自动降级。
 
-## 7. lua2c MVP 因素转正式 flag
+## lua2c MVP 因素转正式 flag
 
 
 `mvp/src` 的改动上移到生产 `lua2c/src`：
@@ -479,13 +479,13 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 - `--guard-init`（现 --mvp-guard）：init 反分析探测。
 - 更新 `--help`、`aot-build.sh` 档位参数、changelog 文档，移除「AOT 不提供源码保护」的过期口径。
 
-## 13. 真 VMP（bvmp）：私有指令编码 + 私有解释器（2026-12-05 起）
+## 真 VMP（bvmp）：私有指令编码 + 私有解释器（2026-12-05 起）
 
 > 用户裁决：**用真 VMP 替代 vmp-lite（XOR blob + 标准 VM）**。vmp-lite 保留代码、注册表标记
 > `deprecated`，不再进 preset。真 VMP 的核心差异：**blob 里的 opcode 不是 Lua 5.5 的 opcode**，
 > 必须由私有解释器用 per-build 逆表还原，标准 VM / unluac 拿到的是「合法字节码但语义随机」。
 
-### 13.1 因子接口（bvmp 组，Scope=vms）
+### 因子接口（bvmp 组，Scope=vms）
 
 | PassID | 强度 | 成本 | 机制 | 依赖 |
 |---|---|---|---|---|
@@ -498,7 +498,7 @@ D2 别名方案落地：VMP 带 upvalue proto 全覆盖、零降级、零回退�
 
 **Phase 0 只实现 `bvmp_isa`**（先行验证端到端可行性）；其余为设计占位，注册表已登记但未接 lua2c。
 
-### 13.2 运行时契约（fork 侧改动，**双树必须同步**）
+### 运行时契约（fork 侧改动，**双树必须同步**）
 
 三条改动点，全部在 `lua` fork 树（`jni/lua` ↔ `HOST_APP/app/src/main/jni/lua`）：
 
@@ -537,7 +537,7 @@ if (l_unlikely(clLvalue(s2v(L->ci->func.p))->p->custom_flag & 1)) {
 }
 ```
 
-### 13.3 构建期契约（lua2c + 构建脚本）
+### 构建期契约（lua2c + 构建脚本）
 
 - `codegen.c`：`l2c_bvmp_setup(seed)` 建表（`o2s`/`s2o`）；`bvmp_subtree_apply(p, set)`
   对整棵子树 `SET_OPCODE`；`dump_proto_bytes` 内 **apply(1) → luaU_dump → apply(0)**，
@@ -554,12 +554,12 @@ dump 端（lua2c）若用默认 `0x01`/`0x5A5A5A5A`，运行端会**多解一次
 **结论：dump 端 lua2c 必须用 `poc/CMakeLists.txt` 同一 cmake 工程构建**（host x86 交叉关闭），
 不能手工 gcc 拼。
 
-### 13.4 Phase 0 验收（edge.lua，SEED=0b5e000000000001，DEVICE_A）
+### Phase 0 验收（edge.lua，SEED=0b5e000000000001，DEVICE_A）
 
 | 项 | base | bvmp_isa | 判定 |
 |---|---|---|---|
 | 语义 digest | 615 字符 | **逐字一致**（coldmix=2592 / coldmix2=72666） | **SAME** |
-| 标准 Lua 5.5.1 `luac551 -l` | — | `bad binary format (int format mismatch)` | **拒认**（原 5.4 基线记录 version mismatch，§13.17 换 5.5.1 复核） |
+| 标准 Lua 5.5.1 `luac551 -l` | — | `bad binary format (int format mismatch)` | **拒认**（原 5.4 基线记录 version mismatch，〈基线版本修正：5.5.1 三方对照〉 换 5.5.1 复核） |
 | 标准 Lua 5.5.1 `lua551 loadfile` | — | REJECT | **拒认**（同上） |
 | 无补丁 fork 执行私有 blob | — | **SIGSEGV**（opcode 未还原） | **拒认** |
 | 性能（rep=2000，min-of-5，per-call） | 0.444 μs | **0.403 μs（−9.2%）** | **≤5% ✓** |
@@ -569,7 +569,7 @@ dump 端（lua2c）若用默认 `0x01`/`0x5A5A5A5A`，运行端会**多解一次
 > 稳定做法 = **进程内 `L2C_REPEAT=N` 循环 + 5 轮取 min/median**。cold proto 在 edge.lua 里
 > 只占 3.6% 工作量，端到端 adb 往返计时完全不可用。
 
-### 13.5 已知局限
+### 已知局限
 
 - `custom_flag` 只有 1 bit 用于 ISA 标记，后续 `bvmp_kstream/omask/dtab` 需要额外标记位
   或 `custom_version` 计数（`custom_version` 目前恒 0）。
@@ -577,7 +577,7 @@ dump 端（lua2c）若用默认 `0x01`/`0x5A5A5A5A`，运行端会**多解一次
   即可解全部 —— 后续 `bvmp_state` 需要 per-proto 表派生。
 - `bvmp_isa` 只换 opcode，操作数与跳转距离明文（`bvmp_omask`/`bvmp_dtab` 未实现）。
 
-### 13.6 PROTECT 参数一致性（事故复盘 + 硬纪律）
+### PROTECT 参数一致性（事故复盘 + 硬纪律）
 
 **事故链**：`LUA_PROTECT_FLAGS` 的 **bit1(0x02) = code 逐字节保护**，`LUA_PROTECT_KEY` 决定
 protect/unprotect 的密钥。dump 端（lua2c）与 load 端（libluajava/libmoonlua）**必须完全同参数**。
@@ -607,12 +607,12 @@ protect/unprotect 的密钥。dump 端（lua2c）与 load 端（libluajava/libmo
    是 moonlua target 的 `PRIVATE` 定义，只有走同一工程才自动生效。
 2. **`lua2c --version`**（`main.c` → `lua2c_protect_info()`，定义在 `lundump.c`，因为宏是
    moonlua 的 PRIVATE，main.c 看不见）输出 `protect_flags=0x%02x protect_key=0x%08x`。
-3. **`docker/lunarcrust-build.sh` §0b `verify_protect_consistency()`**：读 load 端
+3. **`docker/lunarcrust-build.sh` 前文 `verify_protect_consistency()`**：读 load 端
    `$MOONPHASE_JNI/lua/CMakeLists.txt` 的期望值，与 `lua2c --version` 比对；
    **不一致直接 `exit 3`**，避免「构建通过、运行期字节码烂」的静默失效。
    三态实测：一致 → `rc=0` 通过；旧二进制无 `--version` → 告警放行；错值 → `exit 3`。
 
-### 13.7 Phase 1 待办（设计草案，**尚未实现**）
+### Phase 1 待办（设计草案，**尚未实现**）
 
 以下三项由 reviewer 在 2026-12-06 放行时指定，**代码未落地**，仅设计：
 
@@ -640,7 +640,7 @@ custom_version (int, 现恒 0) 复用为特性位图：
 两两组合：语义 digest 逐字 SAME、性能 ≤5%（`L2C_REPEAT` 5 轮 min/median）、
 体积增量、拒认三证（标准 luac / loadfile / 无补丁 fork）。
 
-### 13.8 ③ `custom_version` 特性位图（**已落地 2026-12-06**）
+### ③ `custom_version` 特性位图（**已落地 2026-12-06**）
 
 **位分配**
 
@@ -696,7 +696,7 @@ custom_version bit0      = kstream     bit1 = omask      bit2 = dtab
 在 `OP_ERRNNIL` 上以 `Bx=40638` 越界崩在 `kname()`。**同一份 blob 在设备上正常**
 （libmoonlua 参数正确）。任何自建验证工具都必须显式透传这两个宏。
 
-### 13.9 ② per-proto 逆表（**已落地 2026-12-06**）
+### ② per-proto 逆表（**已落地 2026-12-06**）
 
 **方案 B（reviewer 裁决）**：每个 bvmp proto 持 64 位随机 salt（构建期由 master seed 派生），
 逆表 per-proto 派生：
@@ -734,7 +734,7 @@ orig    = base_s2o[ π_salt⁻¹(stored') ]
 | 语义（多 proto，min8，6 个 bvmp proto） | `rc=0 SEM=SAME len=615` |
 | per-proto salt 唯一性 | 6 个 proto 6 个不同 salt（日志） |
 | 产物无 salt 明文 | `grep`/`strings` 均 0 命中 |
-| 拒认 ① `luac551 -l`（5.5.1 口径） | `bad binary format (int format mismatch)`（原 5.4 记录 version mismatch，见 §13.17 复核） |
+| 拒认 ① `luac551 -l`（5.5.1 口径） | `bad binary format (int format mismatch)`（原 5.4 记录 version mismatch，见 〈基线版本修正：5.5.1 三方对照〉 复核） |
 | 拒认 ② `lua551 loadfile` | REJECT（原 5.4 记录 FAIL） |
 | 拒认 ③ 无补丁 fork 执行 | 解码垃圾 → `RUN false`（报错而非正常执行） |
 | 跨 proto salt 交换 | 两个 proto 都退化为 `global '?' already defined` —— **per-proto 绑定成立** |
@@ -748,7 +748,7 @@ orig    = base_s2o[ π_salt⁻¹(stored') ]
 **该口径不足以证明 ≤5%**，④ 需要「冷 proto 主导」的微基准（叶子函数 ≥16 指令 + 高频调用，
 让它占据绝大部分运行时间）才能给出可信数字。
 
-### 13.10 ④ 性能测量方法论与冷主导基准（2026-12-06）
+### ④ 性能测量方法论与冷主导基准（2026-12-06）
 
 **结论一：3.6% 冷占比的负载无法测 bvmp 开销。**
 edge.lua 里冷 proto 只占约 3.6% 的工作量，bvmp 的解释开销被稀释到与噪声同量级
@@ -787,7 +787,7 @@ edge.lua 里冷 proto 只占约 3.6% 的工作量，bvmp 的解释开销被稀�
 - **辅助**：现实混合负载（edge.lua）上「无大回归」的趋势判断；
 - 每因素同时报语义 SAME / 体积 / 拒认三证 / 与 isa 两两组合。
 
-### 13.11 ④ 宿主 x86 基准 + `L2C_HOST_NO_JNI` 开关（2026-12-06，reviewer 裁决 A+C）
+### ④ 宿主 x86 基准 + `L2C_HOST_NO_JNI` 开关（2026-12-06，reviewer 裁决 A+C）
 
 #### C. 宿主构建开关
 
@@ -833,10 +833,10 @@ edge.lua 里冷 proto 只占约 3.6% 的工作量，bvmp 的解释开销被稀�
 > **BYTE_SAME 比对口径（reviewer 追加要求，2026-12-06）**：`.so` 每次链接都会生成随机
 > `.note.gnu.build-id`（约 19–20 字节），**必须先排除再比**，否则每次都假阳性。
 > 做法二选一：链接加 `-Wl,--build-id=none`；或比对前 `objcopy -R .note.gnu.build-id`；
-> 或直接比**可执行文件本体**（无 build-id，最稳）。本仓库 §13.11 的结论即：可执行文件
+> 或直接比**可执行文件本体**（无 build-id，最稳）。本仓库 〈④ 宿主 x86 基准 + `L2C_HOST_〉 的结论即：可执行文件
 > 0 差异、`.so` 仅 build-id 段不同。
 
-### 13.12 ④ 因素① `kstream`（**已落地 2026-12-06**）
+### ④ 因素① `kstream`（**已落地 2026-12-06**）
 
 **设计**：per-proto 指令字密钥流。存储态 `word' = SET_OPCODE(orig, o2s[orig]) XOR ks[i]`，
 运行时 fetch 解密（内存中保持加密态，dump 只是其一环）：
@@ -862,7 +862,7 @@ fetch:  i = *(pc++); if (proto->bvmp_ks) i ^= bvmp_ks[pc-1-code]; then opcode �
 | 语义（设备，同三负载） | **DEVICE SAME ×3** |
 | 边际开销 `{isa,kstream}` vs `{isa}` | **中位 +4.36%，配对中位 +4.34%，15/15 全正**（min +2.20 / max +6.85） |
 | 体积 | 基准 698792 B→698792 B（**0 增量**，XOR in-place）；edge 828688→828688；boundary 736912→736912；min_ctx 722144→722128（−16 B） |
-| 拒认①`luac551 -l`（5.5.1 口径） | `bad binary format (int format mismatch)`（原 5.4 记录 version mismatch，§13.17 复核） |
+| 拒认①`luac551 -l`（5.5.1 口径） | `bad binary format (int format mismatch)`（原 5.4 记录 version mismatch，〈基线版本修正：5.5.1 三方对照〉 复核） |
 | 拒认②`lua551 loadfile` | REJECT（原 5.4 记录 FAIL） |
 | 拒认③无补丁 fork 执行 | **SIGSEGV**（垃圾解码） |
 | 两两组合 | `{isa,kstream}` vs `{isa}` 即上表边际 +4.36% |
@@ -876,7 +876,7 @@ kstream 是**纯静态**保护（磁盘与内存均加密代码字），运行�
 这个代价可接受；若后续要再压，可把 `bvmp_ks` 与 `bvmp_inv` 合并成单表项（`(ks<<8)|inv`）
 省一次访存。
 
-### 13.13 ④ 因素② `omask` + 合并解码表（**已落地 2026-12-06**）
+### ④ 因素② `omask` + 合并解码表（**已落地 2026-12-06**）
 
 **omask 设计**：per-proto 32 位常量，只覆盖 bit7..31（opcode 位 0..6 必须保持可读）：
 ```
@@ -916,7 +916,7 @@ fetch : e = ent[i]; i ^= (uint32_t)e; SET_OPCODE(i, e >> 32);   // 一次 8 字�
 | 语义·设备（同三负载 × {isa,omask}） | **DEVICE SAME ×3** |
 | 边际（合并表后） | `{isa,ks,omask}` vs `{isa}` 中位 **+3.93%**，配对 +3.59%（15/15 正）；omask 追加在 ks 上 **+0.69%**（配对 +0.36%，8/7） |
 | 体积（.so） | edge 842848 / boundary 751056 / minctx 736288（三配置同尺寸；较 kstream 版 +13.7KB 代码） |
-| 拒认①`luac551 -l`（5.5.1 口径） | `bad binary format (int format mismatch)`（原 5.4 记录 version mismatch，§13.17 复核） |
+| 拒认①`luac551 -l`（5.5.1 口径） | `bad binary format (int format mismatch)`（原 5.4 记录 version mismatch，〈基线版本修正：5.5.1 三方对照〉 复核） |
 | 拒认②`lua551 loadfile` | REJECT（原 5.4 记录 FAIL） |
 | 拒认③无补丁 fork | **SIGSEGV** |
 | 版本闸门 | 伪造未实现位（cv=0x23=35）→ 载入即 `unsupported bvmp version (35)`；正常 blob 正常执行 |
@@ -928,7 +928,7 @@ fetch : e = ent[i]; i ^= (uint32_t)e; SET_OPCODE(i, e >> 32);   // 一次 8 字�
 因此准确表述是：**两因素叠加后的可测开销 ≈ +3.9%，其中真实算术开销≈0，剩余为布局噪声**。
 因素间相对比较（omask 追加在 ks 上 +0.69%、8/7 正负）同样落在噪声内 → omask 实际免费。
 
-### 13.14 ④ 因素③ `dtab` + 布局噪声归因（**已落地 2026-12-06**）
+### ④ 因素③ `dtab` + 布局噪声归因（**已落地 2026-12-06**）
 
 **设计（按 reviewer 要求走 undump 预计算路线）**
 
@@ -974,7 +974,7 @@ fetch : e = ent[i]; i ^= (uint32_t)e; SET_OPCODE(i, e >> 32);   // 一次 8 字�
 **NODEC 开关状态**：已批准未实现（理由如上：它无法达到归因目的）。如仍需要，建议改为
 **运行时 env 开关 + 两个专门构建的 blob**（零 key 版本），属产品改动，等你点头。
 
-### 13.14b 官方 VM 可随机化点位与「共享解释器」短板评估（2026-12-06）
+### b 官方 VM 可随机化点位与「共享解释器」短板评估（2026-12-06）
 
 **可随机化点位（按代价/收益分三档）**
 
@@ -1005,7 +1005,7 @@ hook l2c_decode_instr / vmfetch  → 每次取指拿到明文 opcode+操作数
 3. **避免单一 chokepoint**（可选）：解码内联到各站点——但实测内联 keystream +31%，需权衡；当前选择「统一 chokepoint + integrity 保护」。
 4. **诚实边界**：root/内核级 hook 用户态不可阻止，目标仍是成本曲线——让「hook 解码路径」的成本 ≥ 「直接逆向逻辑」的成本。
 
-### 13.14c 红线口径判定表（2026-12-06 裁决）
+### c 红线口径判定表（2026-12-06 裁决）
 
 **裁决**：混合负载 **X=10%**、实验室冷主导 **X=100%**。
 
@@ -1019,13 +1019,13 @@ hook l2c_decode_instr / vmfetch  → 每次取指拿到明文 opcode+操作数
 
 **披露要求**：UI/文档须如实标注「冷代码占比高的场景（>20%）开销可达数十个百分点」，不得只报混合口径数字。
 
-## 13.16 构建种子：真随机 master + 每因素独立 KDF 子种子（**2026-12-06 已落地**）
+## 构建种子：真随机 master + 每因素独立 KDF 子种子（**2026-12-06 已落地**）
 
 > 一句话：种子从「秒级时间 × 栈地址」换成 **getrandom 的 64 位真随机 master**；
 > 15 处 `ctx->obf_seed ^ CONST` 全部换成 `l2c_subseed(master, "<factor>")`
 > = `SHA-256(LE64(master) ‖ factor)[0..8]`，**单因素泄漏不再等于 master 泄漏**。
 
-### 13.16-1 改造前的缺陷（单点妥协）
+### 改造前的缺陷（单点妥协）
 
 | 缺陷 | 位置 | 后果 |
 |---|---|---|
@@ -1033,7 +1033,7 @@ hook l2c_decode_instr / vmfetch  → 每次取指拿到明文 opcode+操作数
 | 单种子全因素 | 15 处 `ctx->obf_seed ^ 0xCONST` | **XOR 常量可逆**：产物里恢复任一因素的派生值 ⇒ `master = derived ^ CONST` ⇒ 离线 re-derive 全部随机场（noreg 键名 / proto 帧平移 / VMP 密钥·长度·算法 ID / guard 串池 / obf 常量树 / vault 种子 / 模块名前缀…） |
 | 顺带两处（本轮一并修） | `main.c` dump_priv 段；seed gate 条件 | ① `--priv-dump-head` 未 pinned 时 master 生成在 dump_priv **之后**，`dump_magic` 退化成常量 `0xD0B57EED` 派生值；② 只开 `vmp_lite`（不叠其它洗牌 pass）时不进 seed gate ⇒ `obf_seed=0`，VMP dump XOR 密钥 `(0x6C2B*(id+1))` 恒定 |
 
-### 13.16-2 新模型
+### 新模型
 
 **熵源** `l2c_random_u64()`（`src/seedkdf.c`）
 
@@ -1058,7 +1058,7 @@ sub_f = LE64( SHA-256( LE64(master) || factor_bytes )[0..8] )
 - 构建日志只打 master：`lua2c: obf-seed=<16hex>`，pinned 时 `lua2c: obf-seed=<16hex> (pinned)`。
   **子种子/派生值一律不打** —— 打了就等于把某个因素的派生结果写进日志，恢复该因素不再需要破 KDF。
 
-### 13.16-3 映射表（15 处 codegen + 1 处 main）
+### 映射表（15 处 codegen + 1 处 main）
 
 | # | 文件:行 | factor | 覆盖的随机场 | 原 XOR 常量去向 |
 |---|---|---|---|---|
@@ -1081,22 +1081,22 @@ sub_f = LE64( SHA-256( LE64(master) || factor_bytes )[0..8] )
 
 保留原常量只为「多一层混合」，**派生值不再直通 master**：攻击者拿到 `sub_f ^ CONST` 只得到 `sub_f`。
 
-### 13.16-4 单点妥协消除论证
+### 单点妥协消除论证
 
 - **不可逆性**：`sub_f` 是 SHA-256 输出截断。由 `sub_f` 求 `master` 需对 SHA-256 压缩函数求前像（256 位域），截断到 64 位后每个 `sub_f` 对应约 `2^192` 个 KDF 输出候选，且无代数结构可解。
 - **无线性关系**：旧模型 `sub = master ^ CONST` 是双射，一处恢复等于 master 直给；新模型不同 factor 是**同一 master 的独立压缩实例**（后缀不同 ⇒ 填充块不同），不存在把多个 `sub_f` 联立解出 master 的线性方程组。
 - **唯一共享量是 master 本身**：它不进产物；产物里只有各因素的派生结果。日志里的 master 是构建侧信息（与产物分离，构建日志按 7 天保留策略管理）。
 - **代价**：单因素被逆向的成本上限从「一次 XOR 反解」抬到「破 SHA-256 前像」，且**多因素泄漏不叠加**（每个 factor 各自独立，泄漏 n 个仍拿不到第 n+1 个）。
 
-### 13.16-5 pinned 可复现语义
+### pinned 可复现语义
 
 | 场景 | 语义 |
 |---|---|
-| `--seed <16hex>` / `LC_SEED` 给定（pinned） | 全部子种子 = `SHA256(pinned‖factor)`。**同 workdir 路径下两次构建产物逐字节一致**（`.so` sha256 相同，`app.c`/`app_tu_*.c`/`app_protos.h`/aarch64 devbin 全等）；跨 workdir 仅 `.note.gnu.build-id` 20 B 不同（§13.11 既定口径） |
+| `--seed <16hex>` / `LC_SEED` 给定（pinned） | 全部子种子 = `SHA256(pinned‖factor)`。**同 workdir 路径下两次构建产物逐字节一致**（`.so` sha256 相同，`app.c`/`app_tu_*.c`/`app_protos.h`/aarch64 devbin 全等）；跨 workdir 仅 `.note.gnu.build-id` 20 B 不同（〈④ 宿主 x86 基准 + `L2C_HOST_〉 既定口径） |
 | 未给（真随机） | 每次构建 master 不同 ⇒ 全部 14 类随机场全变（实测 21 对两两比较，14/14 因素全不同） |
 | 关闭态（无任何消费种子的 pass） | 不进 seed gate，**不打印 obf-seed**；pinned 与随机产物的 `app.c` 逐字节相同 |
 
-### 13.16-6 本轮验收（2026-12-06；宿主 x86_64 + 真机 DEVICE_A）
+### 本轮验收（2026-12-06；宿主 x86_64 + 真机 DEVICE_A）
 
 | 项 | 方法 | 结果 |
 |---|---|---|
@@ -1108,11 +1108,11 @@ sub_f = LE64( SHA-256( LE64(master) || factor_bytes )[0..8] )
 | 复现 | 同 seed `0011223344556677` 同路径两次全量构建 | `.so` sha256 `5cb10d4f…` **相同**；`app.c`/TU/protos/devbin（`6195d436…`）全等 |
 | 回归·edge | 未 pinned 随机种子，F1 全因素档 | 宿主 / 真机 / 解释器三方 **SAME**，`EDGE` 段长 **615**，`coldmix=2592` / `coldmix2=72666` 命中锚点 |
 | 回归·新旧对照 | 旧 lua2c（同 seed）vs 新 lua2c | edge 宿主+真机 **NEW_vs_OLD_SAME** |
-| 回归·boundary | 12 段 | 11 段 SAME；`DBGINFO`（指针值）与 `HOTLOOP`（耗时 ms）为 §4h-1 已登记的非确定/基线限制段，新旧同态 |
+| 回归·boundary | 12 段 | 11 段 SAME；`DBGINFO`（指针值）与 `HOTLOOP`（耗时 ms）为 〈边界矩阵结果〉 已登记的非确定/基线限制段，新旧同态 |
 | 回归·min_ctx | MANYUP | 新/旧 × 解释器/宿主/真机 **MANYUP=55** 全一致 |
 | 关闭态 | PLAIN（仅 transpile）pinned vs 随机 | `app.c` **逐字节相同**；`.so` 仅 build-id 差异 |
 
-### 13.16-7 边界与遗留
+### 边界与遗留
 
 1. ~~**`cipher_pool` / `cell_tag` 需下游显式 `-DL2C_CIPHER_POOL` / `-DL2C_CELL_TAG`**（`inline_rt.h` 的类型与表定义在该守卫内），`docker/lunarcrust-build.sh` 未注入这两个 `-D`，属**既有集成缺口**~~ —— **已修复（2026-12-06，pass→宏映射表）**：build script 以 `impl_macro_of()`/`impl_l2c_flag_of()` 同源派生 CLI 旗标与编译期 `-D`，注入全部三个编译站点（IR TU / integrity p1 / 最终 p2），并加 `assert_impl_flags` 构建期断言（pass 选中但宏未注入 / 头文件无守卫 → `exit 4`）。回归默认档恢复可含这两项。
 2. **`pass.go` 未改**：种子不是 pass，pass 注册表与档位语义不受影响。
@@ -1120,7 +1120,7 @@ sub_f = LE64( SHA-256( LE64(master) || factor_bytes )[0..8] )
 4. **不动生产**：`lua2c` 全程未改，本轮 lua2c 装在与生产隔离的 workdir（`LC_LUA2C_HOME` 指向），构建仍走 `tools/lua2c/poc/CMakeLists.txt` 同工程（`LUA_PROTECT_*` 透传，`--version` 自检 `0x03/0x89abcdef` 一致）。
 5. **清理自证**：设备 `$DEVICE_DIR` 本轮自建的 `sd_*` 测试件全删，基线文件数回到 **44**；宿主临时工具（`kdf_check`、`gr_trace.so`、`v/`、`v3/`、`v4/`、`base/`）全部在 `$WORK/seedkdf` 下，不在仓库内。
 
-### 13.17 基线版本修正：5.5.1 三方对照（**2026-12-06，MAINTAINER 指定**）
+### 基线版本修正：5.5.1 三方对照（**2026-12-06，MAINTAINER 指定**）
 
 **背景**：此前拒认基线用的是 WSL apt 的 lua **5.4.6**，而 fork 是 **Lua 5.5.1**（`lua.h` 19–21 行）。
 本轮换官方 `lua-5.5.1.tar.gz`（lua.org 直连 200 OK）重建两条基线：
@@ -1191,7 +1191,7 @@ bvmp 多出的代价换来内存加密态 + 私有 ISA + 因素扩展面。设�
 edge：vmp_lite 844648 / bvmp 845344（+0.08%）；boundary 752856/753568；min_ctx 738088/738784；bench 714768/715480。
 （bvmp 比 vmp_lite 平均 +0.1%，可忽略。）
 
-### 13.18 E2：full_cff 的 per-proto 选择性（`--flatten-selective`，**2026-12-06 已落地，全绿**）
+### E2：full_cff 的 per-proto 选择性（`--flatten-selective`，**2026-12-06 已落地，全绿**）
 
 **背景**：full_cff 自 2026-12-04 起处于「拒收但存在」悬置态——`--flatten` 全量平坦化实测
 +38%/+5.7% 性能灾难，构建脚本 exit 3 拒绝，pass.go 已声明 `Selective: true` 但实现缺失。
@@ -1231,8 +1231,8 @@ edge：vmp_lite 844648 / bvmp 845344（+0.08%）；boundary 752856/753568；min_
 
 **pass.go**：`PassFullCFF` 的 Flags `--flatten` → `--flatten-selective`（注释完整说明
 selective 语义/冷名单来源/互斥/空名单行为）；pass id 复用 `full_cff`（语义修正：行为从
-全量变为选择性，id 稳定性优先，缓存键/日志不断裂）。docs 同步（§2/§3/§4/§4b/§4g-0/命名约定/
-§11/Pass 三态矩阵）。
+全量变为选择性，id 稳定性优先，缓存键/日志不断裂）。docs 同步（前文/前文/〈兼容矩阵〉/〈第二轮·可用性组合筛选〉/前文/命名约定/
+前文/Pass 三态矩阵）。
 
 **验收（全绿）**：
 
@@ -1245,7 +1245,7 @@ selective 语义/冷名单来源/互斥/空名单行为）；pass id 复用 `ful
 | 热主导对照（perf.lua 200k while × 10，宿主 15 轮） | base 32.8ms / **full +53.9%（15/15 正）** / **sel −7.6%（0/15 正，即 sel 全程 ≤base）**——全量平坦化热 proto 的灾难复现（+38%~54%），selective 版热 proto 未被平坦化故无惩罚；sel 低于 base 属布局噪声（proto1 状态机重排后 icache 更友好） |
 | 混合负载（edge.lua，宿主 rep=2000 × 21 轮） | base 0.082ms / hybrid +3.5% / **sel −4.5%** / **full +10.6%（14/7 正）**——噪声半幅 ±16% 下 full 的正偏显著、sel 与 base 无差异；冷占比 3.6% 场景 selective 免费成立 |
 | 体积（构建脚本管线 .so，LC_PASSES=L2 vs L2+full_cff vs +bvmp） | base 939224 / sel 937096（−2128B）/ selbvmp 926752——selective 冷 proto 状态机化反而小于 L2 基线（状态机代码比原 goto 链短） |
-| 拒认（selbvmp 产物私有 ISA blob P26/P27 XOR 解出） | luac551 -l `bad binary format (int format mismatch)` ×2；lua551 loadfile REJECT ×2（原 5.4 记录 version mismatch/FAIL ×2，§13.17 口径）；无补丁 fork 解释器 P26 SIGSEGV（垃圾解码）/ P27 静默拒载 |
+| 拒认（selbvmp 产物私有 ISA blob P26/P27 XOR 解出） | luac551 -l `bad binary format (int format mismatch)` ×2；lua551 loadfile REJECT ×2（原 5.4 记录 version mismatch/FAIL ×2，〈基线版本修正：5.5.1 三方对照〉 口径）；无补丁 fork 解释器 P26 SIGSEGV（垃圾解码）/ P27 静默拒载 |
 | 关闭态回归（不含 full_cff 逐字节） | 旧二进制（seedkdf/home）vs 新二进制 × 8 组合（L0/L1/L1b/L2/bs/shuf/bvmp/guard）同 seed 产物 **BYTE_SAME ×8** |
 | L0-L4 preset | 全量单测 ok；l4 断言修正为 BVMPISA（vmp_lite 已 deprecated，测试滞后项） |
 | 互斥 | `--flatten + --flatten-selective` / `--flatten-hybrid + --flatten-selective` 均 exit 1 列出冲突；`--flatten-cold` 无 selective 时 exit 1；`--flatten-selective=sideways` exit 1 |
@@ -1258,7 +1258,7 @@ selective 语义/冷名单来源/互斥/空名单行为）；pass id 复用 `ful
 - 生产 `lua2c` 全程未动；本轮 lua2c 装在 `$WORK/e2/home`（LC_LUA2C_HOME），promote
   走既有流程。
 
-### 13.19 尾调用 trampoline：AOT 路径 2000 层尾调用 C stack overflow 修复（**2026-12-06 已落地，全绿**）
+### 尾调用 trampoline：AOT 路径 2000 层尾调用 C stack overflow 修复（**2026-12-06 已落地，全绿**）
 
 **缺陷**：`boundary_poc.lua` 的 `TAIL2000`（2000 层尾调用）在解释器（std551/fork551）
 输出 `true:2000`，而所有 AOT 产物（base/vmp_lite/bvmp_isa）全部 `false:C stack overflow`。
@@ -1327,7 +1327,7 @@ selective 语义/冷名单来源/互斥/空名单行为）；pass id 复用 `ful
   负载覆盖，语义按 `lua_callk` 同款机制推演（续体按恢复后 CallInfo 重算个数），
   后续用 coro+尾调用组合负载验证。
 
-### 13.20 E3·emit 多形态：opcode → C 语句形状去指纹（`--emit-multiform`，2026-12-06 已落地）
+### E3·emit 多形态：opcode → C 语句形状去指纹（`--emit-multiform`，2026-12-06 已落地）
 
 **动机**：`emit.c` 对每个 opcode 发射固定形态的 C 语句（`L_<pc>: /* OP_XXX */` +
 固定的 `l2c_gettable/setobj/luaD_call` 序列）= 1:1 指令形状指纹。攻击者可据此写
@@ -1400,7 +1400,7 @@ pinned seed（`--seed`）下跨构建可复现。种子只进混合函数，绝�
    多轮重连未恢复 ≥10 min），真机回归列入卡点待补跑（host 侧语义/联合已绿；
    真机语义风险点 = 同一产物二进制，宿主绿 ⇒ 真机预期同绿，但仍按纪律补跑）。
 
-### 13.21 guard 检测多样化：每检测 2~3 套等价实现 + 检查执行序随机化（`--guard-div`，**2026-12-06 已落地，全绿**）
+### guard 检测多样化：每检测 2~3 套等价实现 + 检查执行序随机化（`--guard-div`，**2026-12-06 已落地，全绿**）
 
 **动机**：guard 系（anti_debug / anti_frida / anti_hook / anti_emulator / sig_verify）此前
 **每个检测恰一套实现 + 检查序固定**。攻击者逆一次 guard（定位 TracerPid 读法、maps 关键字
@@ -1476,9 +1476,9 @@ Scope=runtime、Perf=Cheap、**不进任何档位 preset**（`LC_PASSES=guard_di
 6. 验证脚本：`tools/lunarcrust/gd_closed_regress.sh`（关闭态回归）、`gd_matrix.sh`
    （G 矩阵 + 每检查正向）、`gd_variants.sh`（变体覆盖 + 宿主语义 + 二进制回归）。
 
-## 14. 源码分叉合并（poc/src ⊕ mvp/src，2026-12-06）
+## 源码分叉合并（poc/src ⊕ mvp/src，2026-12-06）
 
-### 14.1 分叉成因
+### 分叉成因
 
 `tools/lua2c/` 下并存三棵树，**互不包含**（2026-12-06 合并前实测 grep 计数）：
 
@@ -1496,7 +1496,7 @@ Scope=runtime、Perf=Cheap、**不进任何档位 preset**（`LC_PASSES=guard_di
 （2026-12-05～06），两条线都从生产 `lua2c` 的同一祖先分叉，**没有任何一次合并**。
 结果 = 两套各有一半特性，任一棵都不能 promote。
 
-### 14.2 合并决策与映射表
+### 合并决策与映射表
 
 **以 `poc/src` 为基**（特性最多：bvmp + tail + seedkdf + E2），合入 `mvp/src` 的
 vault + scrub。备份：`poc/src.bak_merge_20261206/`（`cp -a`，468K）。
@@ -1534,9 +1534,9 @@ mvp 更旧的形态（`ctx->obf_seed` 直用、旧 `flatten` 两档、旧 `e_TAI
 **冲突热点处理**（`emit_proto` / `dump_proto_bytes` / `luaopen_app` 段）：
 vault 与 bvmp 都改 `emit_proto`，合并后 `--bvmp=isa` 的 `l2c_bvmp_dispatch` 分支与
 `--vault` 的 `l2c_vault_install` 各自独立发射，不共享状态（`custom_flag` bit0 vs
-vault 槽表），联合编译/运行见 §14.3 联合验证。
+vault 槽表），联合编译/运行见 〈验证数据〉 联合验证。
 
-### 14.3 验证数据（2026-12-06，WSL Ubuntu-24.04 + 真机 DEVICE_A）
+### 验证数据（2026-12-06，WSL Ubuntu-24.04 + 真机 DEVICE_A）
 
 **a. 编译**：`poc/CMakeLists.txt` 同工程
 （`-DLUA_SRC=jni/lua`，`CMAKE_C_FLAGS` 含
@@ -1584,7 +1584,7 @@ vs 生产 `lua2c`：DIFF，且差异**全部可归因于 poc 合并前既有特�
 `--bvmp=isa --vault`）与 boundary_poc（closed / `--vault`）全部
 **DEV_vs_HOST=SAME**；`$DEVICE_DIR` 44 基准目录未触碰（50 项在位）。
 
-### 14.4 后续纪律
+### 后续纪律
 
 1. **构建纪律**：`lua2c` 只由 `tools/lua2c/poc/CMakeLists.txt` 单一工程构建
    （`-DLUA_SRC=<jni/lua>` + 上述 CFLAGS 透传 PROTECT 参数）。**`mvp/src` 不再作为
@@ -1600,9 +1600,9 @@ vs 生产 `lua2c`：DIFF，且差异**全部可归因于 poc 合并前既有特�
    纳入 promote 前必跑集；本轮已验证 `bvmp×vault`、`bvmp×scrub`，`vault×scrub` 与
    三项同开按同法补跑（宿主 + 真机）。
 
-## 15. debug 反射兼容：debug.getinfo 垫片 + debug 暴露面审计（2026-12-07）
+## debug 反射兼容：debug.getinfo 垫片 + debug 暴露面审计（2026-12-07）
 
-### 15.1 缺口确诊
+### 缺口确诊
 
 AOT 把每个 Lua 函数编成 C 闭包（`lua_pushcclosure(L, protoN, nup)`），而原生
 `lua_getinfo` 的 `funcinfo()` 只看 `Closure` 类别，因此对 AOT 闭包只能给出 C 语义：
@@ -1624,7 +1624,7 @@ AOT 把每个 Lua 函数编成 C 闭包（`lua_pushcclosure(L, protoN, nup)`）�
 不进任何档位 preset，构建脚本 `LC_PASSES=debug_shim` 直通）。关闭态零发射，
 产物与旧版逐字节一致。
 
-### 15.2 垫片契约（字段映射）
+### 垫片契约（字段映射）
 
 `debug.getinfo([thread,] f|level [, what])`。目标为 **AOT 闭包 / AOT 栈帧** 时按下表
 填充；其余目标（解释器闭包、普通 C 函数、越界 level、非法参数/非法 option）**转交
@@ -1650,7 +1650,7 @@ option 语义：支持 `n/S/l/u/t/f/L/r` 全字符集；`'>'` 首字符与未知
 `invalid option`；`level` 越界返回 `nil`（与原生 `luaL_pushfail` 一致，且此时不校验
 option 字符——顺序与 `ldblib.c` 的 `db_getinfo` 一致）。
 
-### 15.3 源池 / 行号 / 元数据发射（codegen 侧）
+### 源池 / 行号 / 元数据发射（codegen 侧）
 
 四张只读表在 `codegen_finish` 中、`L2C_UPNAME_OFF` 之后 `#include "aot_compat.h"`
 之前发射（仅 `ctx->debug_shim` 时）：
@@ -1673,7 +1673,7 @@ option 字符——顺序与 `ldblib.c` 的 `db_getinfo` 一致）。
 文件，该字段可 `true/false` 翻转；`function(...)` 声明了 `...` 也常报 `false`。
 AOT 侧给确定性语义：声明了 `...` ⇔ `isvararg=true`。
 
-### 15.4 release 二元语义
+### release 二元语义
 
 | 触发 | 行号区间 | activelines | 源名 | what |
 |---|---|---|---|---|
@@ -1684,7 +1684,7 @@ AOT 侧给确定性语义：声明了 `...` ⇔ `isvararg=true`。
 release 下 `what` 仍能区分 main 与普通函数：原生靠 `linedefined == 0` 推断，行号归零
 后该判据失效，故用 `is_main` 位替代（语义等价、且不泄漏行号分布）。
 
-### 15.5 debug 暴露面审计（AOT 视角）
+### debug 暴露面审计（AOT 视角）
 
 实测脚本：`tools/lunarcrust/edge/debug_audit.lua`（解释器 / AOT 垫片开 / AOT 垫片关
 三侧各跑一次）。
@@ -1710,14 +1710,14 @@ upvaluejoin + setfenv + 大量闭包」的组合序列在进程退出期出现�
 （`loc_probe.lua` / `upv_probe.lua` / `sf_step1.lua` 均 rc=0），因此判定为既有垫片间
 的 GC/帧槽交互问题，建议单独立项排查，不在本 pass 内顺带改语义。
 
-### 15.6 关闭态零影响与验证矩阵
+### 关闭态零影响与验证矩阵
 
 关闭态（不传 `--debug-shim`）**零发射**：不产生任何新表、`lua2c_init_state` 仍调用
 4 参 `l2c_compat_install`，`app.c` 与二进制逐字节不变。
 
 | 验证 | 负载 | 结果 |
 |---|---|---|
-| 逐字段对齐（debug 口径） | `getinfo_probe.lua`（146 行输出：函数形式 9 组 option、level/thread、错误路径、源名结构、行集） | 解释器 vs AOT 逐字节 SAME（豁免 isvararg，见 §15.3；known gap = level 形式 `currentline`） |
+| 逐字段对齐（debug 口径） | `getinfo_probe.lua`（146 行输出：函数形式 9 组 option、level/thread、错误路径、源名结构、行集） | 解释器 vs AOT 逐字节 SAME（豁免 isvararg，见 〈源池 / 行号 / 元数据发射〉；known gap = level 形式 `currentline`） |
 | 逐字段对齐（release 口径） | 同上（145 行） | 按 release 二元归一后 SAME（行号 0、空行集、中性源名） |
 | 三负载语义 | `edge.lua` / `boundary_poc.lua` / `min_ctx.lua`（`--tail-tramp`） | 解释器 = AOT(off) = AOT(on) 三方 SAME |
 | 关闭态逐字节 | L0 / L1 / L2 / L4 | `app.c` 与二进制均逐字节 SAME（旧 lua2c = 改动前工作树快照） |
@@ -1729,7 +1729,7 @@ upvaluejoin + setfenv + 大量闭包」的组合序列在进程退出期出现�
 `tools/lunarcrust/bench_getinfo_device.sh`（真机）、`tools/lunarcrust/aot_host_run.sh`
 （生成 + 宿主链接 + 运行）。
 
-### 15.7 已知缺口（记录在案，未在 v1 覆盖）
+### 已知缺口（记录在案，未在 v1 覆盖）
 
 1. `currentline`：AOT 帧没有 `pc → line` 映射，level 形式恒 `-1`（原生对 C 帧同样
    `-1`）；函数形式原生也恒 `-1`，故只有 level 形式与解释器不同。
@@ -1738,16 +1738,16 @@ upvaluejoin + setfenv + 大量闭包」的组合序列在进程退出期出现�
    `file:line:` 缺失（同因 1）。消息正文与参数序号逐字节一致。
 3. `name`/`namewhat`：AOT 帧的 CALL 站点已不存在，`namewhat=""`、`name` 缺省（与原生
    「找不到名字」同形）。
-4. `traceback` 帧名（§15.5）与 `getlocal/setlocal` 的 AOT 帧语义（§15.5）属于垫片 v2
+4. `traceback` 帧名（〈debug 暴露面审计〉）与 `getlocal/setlocal` 的 AOT 帧语义（〈debug 暴露面审计〉）属于垫片 v2
    范围。
 
-## 17. 形态 C 私有 VM 可行性原型（2026-12-07 收尾裁决）
+## 形态 C 私有 VM 可行性原型（2026-12-07 收尾裁决）
 
 原型目录：`$WORK/proto/`（`pvm_isa.h` / `pvm_trans.c` / `pvm_vm.c` / `pvm_main.c` /
 `pvm_opnames.h` / `Makefile`），fork 源码副本 `$WORK/lua`。目标：用**自写解释器 +
 自定义 64 位 ISA**（形态 C）替代 bvmp 的「官方字节码逐位加密」，量化其代价与收益。
 
-### 17.1 pc0 诊断结论（原卡点，已定性）
+### pc0 诊断结论（原卡点，已定性）
 
 原报错 `unsupported opcode OP_(null) at pc=0` 的根因**不是** ISA/枚举错位，而是**名字表错表**：
 
@@ -1762,7 +1762,7 @@ upvaluejoin + setfenv + 大量闭包」的组合序列在进程退出期出现�
 `pvm_opnames.h`（由 `gen_opnames.py` 从 `lopcodes.h` 枚举顺序导出，85 项）与枚举严格对齐；
 错的是 `pvm_trans.c` 里仍用 fork 的 `opnames[]`。修法：全部改走 `pvm_opnames` 并做越界保护。
 
-### 17.2 修复 diff 摘要
+### 修复 diff 摘要
 
 | 文件 | 改动 |
 |---|---|
@@ -1775,7 +1775,7 @@ upvaluejoin + setfenv + 大量闭包」的组合序列在进程退出期出现�
 无 CALL 溢出路径，且实参个数恒等于形参个数（主 chunk 0/0、闭包体 1/1），对齐无需搬移。
 函数体真用 `...` 时编译器发射 `OP_VARARG`，由私有 `VARARG` 指令承担（`k=0、C>=1` 之外显式拒绝）。
 
-### 17.3 MMBIN/MMBINI/MMBINK 丢弃安全性（依据 fork 源码，非猜测）
+### MMBIN/MMBINI/MMBINK 丢弃安全性（依据 fork 源码，非猜测）
 
 - `lvm.c:949-961 op_arithI`、`lvm.c:968-974 op_arithf_aux`、`lvm.c:997-1005 op_arith_aux`：
   算术 opcode 在「操作数均为数值」时执行 **`pc++` 跳过紧随的 MMBIN\***（整数/浮点路径都有）。
@@ -1785,7 +1785,7 @@ upvaluejoin + setfenv + 大量闭包」的组合序列在进程退出期出现�
   因此 MMBIN* 对数值子集恒不可达 → 丢弃安全，且丢弃后私有码流不再需要「跳过下一条」的隐式 pc 语义。
 - 边界（明示）：一旦要支持元方法/字符串算术，**必须**实现 MMBIN* 而不是继续丢。
 
-### 17.4 验证数据
+### 验证数据
 
 指令覆盖（`list` 统计，`drop` = MMBIN*）：
 
@@ -1829,7 +1829,7 @@ $WORK/lua.bin: /tmp/pvm_dump.bin:1: unexpected symbol
 自证（无死循环）：`L2C_MAXFETCH=30` 时私有 VM 明确报
 `L2C_MAXFETCH 超限（31 条后仍不返回，疑死循环）`；不设上限时 `w0` 正常结束于 50,000,005 条取指。
 
-### 17.5 性能（宿主 x86-64，`min-of-5`，同进程交替计时）
+### 性能（宿主 x86-64，`min-of-5`，同进程交替计时）
 
 负载 `tmp/w0.lua`：`while i < 10000000 do s = s + i; i = i + 1 end`（每轮迭代官方/私有两边
 各取指 5 条，可比性最好）。三轮独立复测（每轮 5 次取 min）：
@@ -1850,7 +1850,7 @@ $WORK/lua.bin: /tmp/pvm_dump.bin:1: unexpected symbol
 补上元方法分派、GC 屏障、调用/vararg 帧管理后，按 bvmp 现有各因素叠加经验，
 预估会落在 **1.3–1.6x**，仍远低于 bvmp 的 +85%。
 
-### 17.6 工程量估算（覆盖全部 85 opcode）
+### 工程量估算（覆盖全部 85 opcode）
 
 参考基线（fork `lvm.c` 实测统计）：
 
@@ -1880,7 +1880,7 @@ $WORK/lua.bin: /tmp/pvm_dump.bin:1: unexpected symbol
 对照：本次原型（19 条 opcode + 驱动 + 诊断 + 文档）实际投入 ≈ 1.5 人日/单会话。
 **人日随 opcode 覆盖近乎线性**，因为难点不在编码而在 175 个寄存器写站点的语义与屏障。
 
-### 17.8 本次未覆盖 / 已知限制（登记）
+### 本次未覆盖 / 已知限制（登记）
 
 1. **bvmp_isa 一列缺测**：in-process 编码与生产 `lua2c` 不同构。fork `lvm.c` 的
    `dojump` 用 `l2c_djmp(cl) = (pc-1) - code` 且 `e=1`，即 dtab 必须按**测试指令自身**
@@ -1895,9 +1895,9 @@ $WORK/lua.bin: /tmp/pvm_dump.bin:1: unexpected symbol
 4. 混合 int/float 比较在 `|v| > 2^53` 时未逐位对齐官方（`pvm_lt_vals` 走 double），负载未触及。
 
 
-### 17.9 续做一：MMBIN 元方法回退落地（**2026-12-07 已落地，10 用例全绿**）
+### 续做一：MMBIN 元方法回退落地（**2026-12-07 已落地，10 用例全绿**）
 
-§17.3 曾以「非数值操作数直接报错」为原型边界丢弃 MMBIN/MMBINI/MMBINK；本轮按用户
+〈MMBIN/MMBINI/MMBINK 丢弃安全〉 曾以「非数值操作数直接报错」为原型边界丢弃 MMBIN/MMBINI/MMBINK；本轮按用户
 裁决补齐元方法回退（基础设施定位：没有它，`setmetatable` + 算术组合是硬缺口）。
 
 **形态决策——不发独立 MMBIN 指令（与官方三段式等价、由回退内联实现）**
@@ -1960,7 +1960,7 @@ EQ 语义升级：非数值走 `luaV_equalobj(L,x,y)`（同官方：同类型表
 `strnum` 实证字符串前置链：`"4"+t` 两侧操作数均非数值 → 归一失败 → 直达元方法，
 无「字符串先转数字」的假通过（操作数含表，`luaV_tonumber_` 不吃表）。
 
-### 17.10 续做二：私有 pc → 官方 pc → line 映射仅 debug 维护（**2026-12-07 已落地**）
+### 续做二：私有 pc → 官方 pc → line 映射仅 debug 维护（**2026-12-07 已落地**）
 
 **决策**：`PvmProto.pcmap`（`私有 pc → 官方 pc`）**release 不生成**（NULL）；构建参数
 `L2C_PVM_LINE=1`（驱动级 env，`pvm_trans.c` 转译入口一次读取）下生成。release 代价 =
@@ -1982,16 +1982,16 @@ traceback/错误消息缺行号，与 `dump_strip` release 语义同级；debug 
 - debug（`L2C_PVM_LINE=1`）：`pcmap` 生成；反查演示 `priv pc=0 → official pc=0 → line=2`、
   `pc=1 → official pc=3 → line=3`、`pc=2 → official pc=4 → line=4`，与源码行位逐一相符。
 
-**限制登记**：广泛的 `debug.getinfo` / hook 兼容未做（形态 C 全量议题，见 §17.6 估工）；
+**限制登记**：广泛的 `debug.getinfo` / hook 兼容未做（形态 C 全量议题，见 〈工程量估算〉 估工）；
 目前只保证「错误路径带行号 + traceback 不崩」，不是完整可调试契约。
 
-## 18. bvmp 强化：常量表加密 + OP_JMP 目标二次加密 + dtab 一致性修复（**2026-12-07 已落地**）
+## bvmp 强化：常量表加密 + OP_JMP 目标二次加密 + dtab 一致性修复（**2026-12-07 已落地**）
 
 继 既有裁决「优先做 bvmp 既有四因素之外的『控制流 + 常量』强化」，本轮落地三件事：
-`bvmp_kconst`（新因素）、dtab 两端口径统一 + 构建期/载入期断言（§17.8-1 的登记项）、
+`bvmp_kconst`（新因素）、dtab 两端口径统一 + 构建期/载入期断言（〈形态 C 私有 VM 可行性原型 8-1〉 的登记项）、
 跳转目标二次加密（OP_JMP sJ 位密文化）。
 
-### 18.1 bvmp_kconst：常量表加密（`--bvmp=...,kconst`，`L2C_BVMP_V_KCONST = 1<<5`）
+### bvmp_kconst：常量表加密（`--bvmp=...,kconst`，`L2C_BVMP_V_KCONST = 1<<5`）
 
 **缺口**（本轮前的实测证据）：`K[]` 常量池是明文 TValue。对探针 proto（kprobe.lua，
 标记浮点/两个标记整数/标记字符串）的 bvmp blob（剥去外层 XOR key 后）检索，三个
@@ -2040,7 +2040,7 @@ INT 2053054673(LE8)  : FOUND blobP0@298
    并牵动 GC 锚表结构；本轮以 kconst 的「值不可读」先封死信息泄露主面，
    拆分项留待后续（预计 5–8 人日）。
 
-### 18.2 dtab 两端口径统一（§17.8-1 登记项关闭）
+### dtab 两端口径统一（〈形态 C 私有 VM 可行性原型 8-1〉 登记项关闭）
 
 **根因**：`lvm.c` 的 `donextjump` 走 `dojump(ci, ni, 1)`，取 `l2c_djmp = (pc-1)-code`
 即**测试指令**槽位；而 dtab 重建（lundump）只给 `OP_JMP`/循环跳转填目标，
@@ -2069,7 +2069,7 @@ fallback 路径保持 `e`（pc 相对算术按各自现状求值）。`lundump.c
 修复过程中该断言曾真实拦截一次口径漂移（exp=13 got=16777228，
 sJ 位型符号化往返 bug，见 18.3），证明它抓得住两端不同步。
 
-### 18.3 控制流强化：跳转目标二次加密（OP_JMP sJ 位密文化）
+### 控制流强化：跳转目标二次加密（OP_JMP sJ 位密文化）
 
 循环跳转的 Bx 早已存 `(绝对目标 ^ jkey)`，但 `OP_JMP` 的 sJ 位一直是**明文
 相对偏移**——攻击者解出 dump 后可按偏移重建全部直线控制流。本轮补齐：
@@ -2085,7 +2085,7 @@ sJ 位型仅作为 undump 重建表的密文。dtab 关闭（或整组关闭）�
 与 lineinfo，工程量大且与 ivSPLAT 级的 Hikari bcf 功能重叠。二者按现状
 性价比低于 18.1/18.3，登记为后续候选（预计各 3–5 人日）。
 
-### 18.4 验证矩阵（2026-12-07，宿主 x86 WSL）
+### 验证矩阵（2026-12-07，宿主 x86 WSL）
 
 | 项 | 结果 | 证据 |
 |---|---|---|
@@ -2110,7 +2110,7 @@ sJ 位型仅作为 undump 重建表的密文。dtab 关闭（或整组关闭）�
 kconst 解释：dump 侧一次性翻转 / undump 一次性解密，运行期逐指令零参与；
 开销落在「undump 多一次 per-slot mix」，在冷加载占比里不可测。
 
-### 18.5 变更清单（本轮 diff 总览）
+### 变更清单（本轮 diff 总览）
 
 | 文件 | 变更 |
 |---|---|
@@ -2130,7 +2130,7 @@ kconst 解释：dump 侧一次性翻转 / undump 一次性解密，运行期逐�
 fork 双树 `jni/lua` ↔ HOST_APP `app/src/main/jni/lua` 已同步
 （5 文件 md5 成对一致），arm64 `libmoonlua.a` 已用补丁树重建（`$WORK/bvmpx/arm64/`）。
 
-### 18.6 遗留 / 未覆盖（登记）
+### 遗留 / 未覆盖（登记）
 
 1. 真机 DEVICE_A 语义矩阵本轮未跑成：执行期 `adb devices` 无设备（USB 断开，
    mDNS 无服务），arm64 产物与交叉编译链路已就绪（`61_dev.sh`），设备回来即补跑。
@@ -2139,7 +2139,7 @@ fork 双树 `jni/lua` ↔ HOST_APP `app/src/main/jni/lua` 已同步
    影响面大，登记不本轮做。
 3. 常量池拆分 + 索引置换、诱饵跳转、基本块置换：设计记录见 18.1-6 / 18.3。
 
-## 19. 三小修复：isvararg UB / debug 垫片 v2（getlocal·setlocal）/ rc=139 根因（**2026-12-07 全绿**）
+## 三小修复：isvararg UB / debug 垫片 v2（getlocal·setlocal）/ rc=139 根因（**2026-12-07 全绿**）
 
 三处既有缺陷，本轮全部收口。**结论先行**：
 
@@ -2149,7 +2149,7 @@ fork 双树 `jni/lua` ↔ HOST_APP `app/src/main/jni/lua` 已同步
 | ② | `debug.setlocal` 写 AOT 寄存器槽（`loc 7→9`），越界可覆盖 GC 引用；`getlocal` 名字恒 `(C temporary)` | AOT 帧是 C 帧，原生 `luaG_findlocal` 对 C 帧走「(C temporary) + base+n-1」兜底 | 垫片 v2：AOT 帧 `setlocal` 返回 nil 不写内存、`getlocal` 返回 nil；非 AOT 帧补 `level+1` 转交原生（v1 getinfo 同款 bump） |
 | ③ | `getlocal/setlocal + upvaluejoin + setfenv + 多闭包` 组合 rc=139 | **不是 GC 退出序**：`lua_pushcclosure(L, fn, 0)` 在 5.4+ 走 `setfvalue` → **0-upvalue 的 AOT proto 在栈上是 LUA_VLCF**（函数指针=proto 代码地址）。垫片把 `lua_topointer` 结果当 `CClosure*` 解引用 → 读到 `.text` 机器码当 `nupvalues`/upvalue；`l2c_find_env` 撞上垃圾名里的 `_ENV` → `setobj` 向只读代码段写入 → SIGSEGV | `l2c_is_lightcf()` 护栏：light 的 AOT proto 一律走原生回退（原生对 light 有自己的确定语义，且不写内存） |
 
-### 19.1 ① isvararg：宏与运行时脱钩（上游缺陷，非本 fork 引入）
+### ① isvararg：宏与运行时脱钩（上游缺陷，非本 fork 引入）
 
 `isvararg(p)` 只有一个定义（`lobject.h:589`），三个使用点全在 `ldebug.c`：
 `:300`（`collectvalidlines` 判首条 `OP_VARARGPREP`）、`:343`（`ar->isvararg`）、
@@ -2176,7 +2176,7 @@ fork 双树 `jni/lua` ↔ HOST_APP `app/src/main/jni/lua` 已同步
 
 真机（DEVICE_A）`lua_arm` 同探针：`IVA|stability|true/false/true` ×6 一致。
 
-### 19.2 ② 垫片 v2：getlocal / setlocal 对 AOT 帧拒绝
+### ② 垫片 v2：getlocal / setlocal 对 AOT 帧拒绝
 
 契约（`poc/src/aot_compat.h`，`--debug-shim` 安装期替换，关闭态不安装）：
 
@@ -2201,9 +2201,9 @@ fork 双树 `jni/lua` ↔ HOST_APP `app/src/main/jni/lua` 已同步
 
 `debug.traceback` 帧名本轮**未动，且实测无改善**：`debug_audit.lua` 的
 `A|traceback_has_C` 在垫片关闭态与开启态**均为 true**、行数均为 2 —— AOT 帧仍然
-渲染成 `[C]`。按立项约定「先测，无改善再说」→ 不追加改动，登记为遗留（§19.7-4）。
+渲染成 `[C]`。按立项约定「先测，无改善再说」→ 不追加改动，登记为遗留（〈三小修复：isvararg UB / debug〉）。
 
-### 19.3 ③ rc=139：light C function 被当 CClosure 解引用
+### ③ rc=139：light C function 被当 CClosure 解引用
 
 **定位过程（二分，确定性复现 8/8）**：
 
@@ -2238,7 +2238,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 全部 `rc=0`（宿主 + 真机 `bb_off/bb_on/audit_off/audit_on` 均 `RC=0`）；
 `debug_audit` 的 `A|setfenv_ok|false` 两态一致（确定性错误，不再是崩溃）。
 
-### 19.4 三负载语义（宿主 + 真机 DEVICE_A）
+### 三负载语义（宿主 + 真机 DEVICE_A）
 
 `edge.lua` / `boundary_poc.lua` / `min_ctx.lua`（`--tail-tramp`），归一化口径：指针地址、
 `elapsed:`、`HOTLOOP` 计时字段、`results:` 行。
@@ -2251,7 +2251,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 
 硬锚点全部保持：`EDGE 615`、`MANYUP=55`、`HOST_vs_DEV=SAME`。
 
-### 19.5 关闭态与逐字节
+### 关闭态与逐字节
 
 - **产物文本**：`lua2c` 关闭 `--debug-shim` 生成的两份负载（`min_sf.lua`、
   `bisect_b.lua --tail-tramp`）在「改动前工作树 vs 改动后」之间，`app.c`、
@@ -2260,10 +2260,10 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 - **二进制**：因 ③ 的 light-CF 护栏位于 `aot_compat.h`（无条件编译进产物），关闭态
   二进制**有意发生变化**——语义由「rc=139」变为「确定性错误 `setfenv` 失败」，
   这是本轮唯一的一处二进制差异，属修复本身，记录在案。
-- `lua2c`（生产）**未触碰**；`poc/src` 是唯一改动源（§14.4 纪律）。`mvp/src`
+- `lua2c`（生产）**未触碰**；`poc/src` 是唯一改动源（〈后续纪律〉 纪律）。`mvp/src`
   不是构建源，未同步。
 
-### 19.6 变更清单
+### 变更清单
 
 | 文件 | 改动 |
 |---|---|
@@ -2280,18 +2280,18 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 `byte_diff.sh`（关闭态逐字节）、探针 `iva_probe.lua` / `loc_probe2.lua` /
 `bisect_b.lua` / `bisect_c.lua` / `bisect_d.lua` / `min_sf.lua`。
 
-### 19.7 已知缺口 / 边界（登记）
+### 已知缺口 / 边界（登记）
 
 1. 转交原生时错误消息里的函数名退化为 `'?'`（例：`bad argument #1 to '?' (level out of
    range)`）——原生实现以「未注册的 C 函数」身份运行，`luaL_*` 拿不到 `debug.getlocal`
-   这个注册名。消息**正文与参数序号**逐字节一致，属 §15.7-2 同类缺口。
+   这个注册名。消息**正文与参数序号**逐字节一致，属 〈debug 反射兼容：debug.getinfo〉 同类缺口。
 2. AOT 帧负索引（vararg 形式 `getlocal(1,-1)`）不在 v2 拒绝清单：原生对 C 帧本就返回
    nil，不写内存；保持原样。
 3. `debug.setlocal` 对**解释器帧**写入不设防（原生语义，用户自负责）。
-4. 本轮未做：`traceback` 帧名（实测两态均 `[C]`，无改善，见 §19.2）、`mvp/src` 同步、
+4. 本轮未做：`traceback` 帧名（实测两态均 `[C]`，无改善，见 〈② 垫片 v2：getlocal / setlo〉）、`mvp/src` 同步、
    `lua2c` promote。
 
-## 18. 私有 VM 轮子调研与方案修正（2026-12-08）
+## 私有 VM 轮子调研与方案修正（2026-12-08）
 
 **调研方法**：web_search/web_fetch 均不可用（fetch failed），改用 PowerShell `Invoke-RestMethod` 直连 GitHub API（未认证限 10 次/分钟，实测所有 star/许可证/push 时间为实时拉取）。
 
@@ -2318,7 +2318,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 
 **仍必须自研**：① 85 条 opcode 的**执行语义**精确表（unluac 只给操作数格式与反编译语义，不给 `top` 传播/`OP_MMBIN` 后置/`OP_TBC` 顺序/`RETURN B==0` 的 top 语义）；② 热子集选取（需 profile 计数器或 CFG 静态估算）；③ **ESCAPE 状态同步协议**（热区↔官方 VM 的 `L->top`/`ci`/upvalue 链表/`tbc` 一致性，无轮子覆盖）；④ 性能调优。
 
-### 18.10 切换频率度量：热子集+ESCAPE 可行性裁决（2026-12-08，静态度量）
+### 切换频率度量：热子集+ESCAPE 可行性裁决（2026-12-08，静态度量）
 
 **方法**：`$WORK/luac551`（5.5.1 口径）`-l -p` 遍历仓库 116 个真实 .lua（568 proto、14893 条指令；3 个非 Lua 文本跳过）。静态指令流（无运行时 profile），均权近似；`MMBIN*` 按独立 opcode 计。脚本：`.scratch_escape/analyze.py`、`cost.py`、`grid.py`（只读分析，未动生产代码）。
 
@@ -2351,9 +2351,9 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 3. **推荐形态：慢路径混合 + 自适应双保险**——热集 top45~55 + 单条冷指令内联慢路径（e≤0.5 次/1000，C 在 20~100ns 区间均为 1.2×+）+ per-proto 阈值 θ=20~30 兜底 edge 类 proto（防最坏 414 次/1000 的极端帧）。ESCAPE 协议仍要做，但切换频率进入「每 2000+ 条一次」量级，协议复杂度风险可控。
 4. **profile 依赖警示**：以上为静态均权；热 proto 的 runtime 权重可能更集中（CALL/GETTABUP 占比更高），真实 e 会更低——即静态结果是**上界近似**，方向性结论稳。落地前用 profile 计数器复测一次（对应本节「热子集选取需 profile 计数器」项）。
 
-> **S 列方向更正（2026-12-08 补注）**：本节模型里的 `S`（私有 VM 提速）取 1.1~1.7 是**方向误读**——§17.5 的 `1.07~1.14x` 是私有 VM 的**耗时比**（更慢），实际 `S = 0.877~0.935`。以 §18.11 的重算表为准；本节的定性结论（切换频率形态、冷段分布、θ 区间）不受影响。
+> **S 列方向更正（2026-12-08 补注）**：本节模型里的 `S`（私有 VM 提速）取 1.1~1.7 是**方向误读**——〈性能〉 的 `1.07~1.14x` 是私有 VM 的**耗时比**（更慢），实际 `S = 0.877~0.935`。以 〈ESCAPE 切换成本实测校准〉 的重算表为准；本节的定性结论（切换频率形态、冷段分布、θ 区间）不受影响。
 
-### 18.11 ESCAPE 切换成本实测校准（2026-12-08，host 实测）
+### ESCAPE 切换成本实测校准（2026-12-08，host 实测）
 
 **目的**：18.10 的 `Rc` 模型里有两个**估算**量——单次切换成本 `C`（假设 20~100ns，最坏 300~800ns）与官方 VM 单指令 `T_o`（假设 4ns）。整个「热子集+ESCAPE」方案是否成立押在 `C` 上。本轮用**真二进制**把两个量测出来并重算模型，不用估算代替测量。
 
@@ -2368,7 +2368,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 - **M3**：照抄原型形状的私有解释器（`TValue` 槽数组 + 自写 switch），同一条冷 opcode `GETI` 两变体（switch 内联 `luaH_getint` vs `noinline` 慢路径函数），外加「纯调用开销」微基准。`objdump` 已验证 `noinline` 真 emit 了 `call`，不是被内联掉的假测。
 - **M4**：私有码 8 热 + L 冷，对照「一次 ESCAPE 跑 L 条 GETI」，L=0..8 扫，比墙钟。
 
-#### 18.11.1 四个实测数字（ns，跨 3 轮中位数）
+#### 四个实测数字（ns，跨 3 轮中位数）
 
 | 量 | 场景 | 值 | 跨轮 min–max | 备注 |
 |---|---|---|---|---|
@@ -2393,7 +2393,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 3. **C_inline ≈ 0**：多包一层 noinline 函数在 10 条指令的循环里**测不出开销**（−1.7ns 是布局效应，纯调用微基准上界 0.23ns）。慢路径内联的钱花在「冷指令语义本身」（1.63 ns/条），不是花在调用层。
 4. **交叉点 ≈20 条**（噪声敏感，18–34）：冷段 ≥20 条才轮到切引擎更便宜；而 18.10 实测冷段分布是 **89.5% 长度=1、无 ≥4**，所以「内联优先」在当前语料上是**无条件最优**，不存在需要策略阈值的边界。
 
-#### 18.11.2 与 18.10 假设的对照（本轮最关键的修正）
+#### 与 18.10 假设的对照（本轮最关键的修正）
 
 | 量 | 18.10 假设 | 本轮实测 | 倍数 |
 |---|---|---|---|
@@ -2403,11 +2403,11 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 
 即：**「ESCAPE 切换成本可能吃掉收益」这个风险被证伪**——真实切换只值 3 条指令的时间，比 18.10 的乐观假设还便宜。
 
-#### 18.11.3 重算成本模型
+#### 重算成本模型
 
 公式沿用 18.10：`Rc = p/S + e·C/(1000·T_o) + (1-p)`，`e` 取 18.10 静态表（top35/45/55/60 = 36.9/17.7/6.0/2.7 次/1000），`p` 取覆盖率（0.9585/0.9817/0.9940/0.9973）。实测代入 `T_o=1.788`、`C=5.785`（precall）。表内数字是**倍率**（`1/Rc`，>1.00 才是收益）；★ = S 有实测支撑（17.5：S=1.07~1.14），其余 S 是假设。
 
-**S 的方向修正（先读这段）**：§18.10 的 `S` 列与本节的初稿都把 §17.5 的 `1.07~1.14x` 当成「私有 VM 提速 1.07~1.14 倍」，**方向反了**。§17.5 原始表是 `official 65.66 ms / privateVM 72.24 ms`，`比值(min)=1.10x` 指**私有 VM 的耗时是官方的 1.10 倍**（慢 10%）；§17.5 结论行写的是「私有 VM ≈ 1.07~1.14x 官方**耗时**」，并预估补全元方法/GC/CALL 帧后落到 `1.3~1.6x` 耗时。因此真正的提速系数是 `S = 1/R_priv`，实测 **S = 0.877~0.935**，全语义预估 **S = 0.63~0.77**。**至今没有任何一次测量支持 S > 1。**
+**S 的方向修正（先读这段）**：〈切换频率度量：热子集+ESCAPE 可行性裁决〉 的 `S` 列与本节的初稿都把 〈性能〉 的 `1.07~1.14x` 当成「私有 VM 提速 1.07~1.14 倍」，**方向反了**。〈性能〉 原始表是 `official 65.66 ms / privateVM 72.24 ms`，`比值(min)=1.10x` 指**私有 VM 的耗时是官方的 1.10 倍**（慢 10%）；〈性能〉 结论行写的是「私有 VM ≈ 1.07~1.14x 官方**耗时**」，并预估补全元方法/GC/CALL 帧后落到 `1.3~1.6x` 耗时。因此真正的提速系数是 `S = 1/R_priv`，实测 **S = 0.877~0.935**，全语义预估 **S = 0.63~0.77**。**至今没有任何一次测量支持 S > 1。**
 
 以下按 `R_priv`（私有/官方耗时比，>1 = 更慢）重算：`Rc = p·R_priv + e·C/(1000·T_o) + (1-p)`，`T_o=1.788`、`C=5.785`（precall）。表中为 `1/Rc`：**>1.00 才是收益，<1.00 就是净变慢**。
 
@@ -2451,7 +2451,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 
 即：**即便是最省的 B/top45 形态，也必须让私有 VM 反超官方 VM 2% 才能做到「不拖慢」**；而现有实测是慢 7~14%。
 
-#### 18.11.4 裁决（实测口径，不打折）
+#### 裁决（实测口径，不打折）
 
 1. **C 不是问题。** 实测 5.79 ns（`precall` 直管）/ 17.4 ns（`lua_pcall`），折 3.2 条指令；18.10 担心的 20~800 ns 场景不存在。ESCAPE 协议本身的工程量与正确性风险仍在，但**性能上不再是门槛**。
 2. **`R_priv` 才是门槛，而且现状是负的。** 实测私有 VM 慢 7~14%（`0.823~0.927x`，取决于热集与形态），补全元方法/GC/CALL 帧后预估慢 30~60%（`0.59~0.77x`）。**纯 ESCAPE 与慢路径混合在现有 S 下都是净变慢**，扩大热集只能把 `0.82x` 抬到 `0.93x`，抬不过 1.00。
@@ -2512,9 +2512,9 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
   安全深度实测）；`$DEVICE_DIR` 44 个历史基准仍未动，新增产物全部在
   `$DEVICE_DIR/p0dev`。
 
-## 18.12 私有 VM 提速上限探针（S 探针，2026-12-08，host 实测）
+## 私有 VM 提速上限探针（S 探针，2026-12-08，host 实测）
 
-**目的**：§18.11.4-5 把「私有 VM 第三层」的唯一剩余未知量定成 `R_priv`（私有/官方耗时比），并指出
+**目的**：〈ESCAPE 切换成本实测校准 4-5〉 把「私有 VM 第三层」的唯一剩余未知量定成 `R_priv`（私有/官方耗时比），并指出
 唯一可能反超官方的手段是**per-proto 超指令融合** + **computed-goto 分发**，但上限从未测过。
 本轮把这两条在原型形状上**真做出来实测**，给 `R_priv` 的现实下界，并据此裁决投不投。
 
@@ -2532,7 +2532,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 **五个引擎**：`official(fork551)` / `priv-switch/plain` / `priv-cg/plain`（E2）/ `priv-switch/fuse`（E3）/
 `priv-cg/fuse`（E4 = E2+E3）。`R_priv = 私有耗时 / 官方耗时`。
 
-### 18.12.1 E1：基线复现——**能复现，但 §17.5 的口径少算了三处检查**
+### E1：基线复现——**能复现，但 〈性能〉 的口径少算了三处检查**
 
 `base/` = `$WORK/proto` 原样；`base_min/` = 仅去掉热循环里三处**每指令级**开销，其余一字不改：
 
@@ -2544,20 +2544,20 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 三处检查（`pvm_vm.c` 主循环）：① `pc < 0 || pc >= pp->ncode`；② `if (cap > 0 && ++fetched > cap)`
 （**每指令一次读-改-写**）；③ `if (stats != NULL) { stats->fetched++; ... }`。合计 **+41% 耗时**。
 
-所以 §17.5 的 `1.07~1.14` 能复现（本轮 **1.02~1.04**，略好），但**前提是这三条不在热路径上**；
-`pvm_vm.c` 在 §17.5 之后被 §17.9 的元方法扩容改过（mtime 22:09 > 最后一次基线 bench 19:09），
-今天直接跑原样二进制是 1.45~1.50。两个排除性实验（`base17`/`base18`，见 README §4）证明
+所以 〈性能〉 的 `1.07~1.14` 能复现（本轮 **1.02~1.04**，略好），但**前提是这三条不在热路径上**；
+`pvm_vm.c` 在 〈性能〉 之后被 〈续做一：MMBIN 元方法回退落地〉 的元方法扩容改过（mtime 22:09 > 最后一次基线 bench 19:09），
+今天直接跑原样二进制是 1.45~1.50。两个排除性实验（`base17`/`base18`，见 README 〈兼容矩阵〉）证明
 **不是**元方法扩容的锅、也**不是**槽置换间接寻址的锅（`perm[r]=r` 与置换版 86.0 vs 86.2 ms，无差异）。
 
 > 附带结论（对生产形态有用）：**寄存器/常量槽置换这两项混淆几乎免费**，别再把它算进性能预算。
 
-### 18.12.2 E2：computed goto——**官方本来就是 computed goto，这项只能追平**
+### E2：computed goto——**官方本来就是 computed goto，这项只能追平**
 
 **关键事实（先读这条）**：官方 fork551 **已经**在用 computed goto。
 `lvm.c:40-44` 在 `__GNUC__` 下把 `LUA_USE_JUMPTABLE` 定义成 1，`lvm.c:1230` 处 `#include "ljumptab.h"`，
 那里 `#define vmdispatch(x) goto *disptab[x];`。实测自证：`gcc -E lvm.c | grep -c 'goto \*'` = **80**
 （每个 opcode 一个标签地址）；`-DLUA_USE_JUMPTABLE=0` 时 = 0。
-**因此 E2 最乐观也只能追平，不可能反超官方**——这与 §18.10/18.11 的定性一致，现在是硬证据。
+**因此 E2 最乐观也只能追平，不可能反超官方**——这与 〈切换频率度量：热子集+ESCAPE 可行性裁决〉/18.11 的定性一致，现在是硬证据。
 
 但原型用的是**朴素 switch**，这在 E2 之前让私有 VM 白吃了一大截：把 `switch` 换成 computed goto
 （case 体**逐字相同**——两版共用同一份 `pvm_body_base.h`/`pvm_body_ext.h`，只换分发机制），
@@ -2576,15 +2576,15 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 | **算术/分支三类均值** | **1.187 → 0.991** | **−20%** |
 | **表/调用四类均值** | **1.288 → 1.190** | **−9.8%** |
 
-**这一条修正了 §17.5 的定性**：`1.07~1.14` 是「switch 版私有 VM vs computed-goto 版官方 VM」，
+**这一条修正了 〈性能〉 的定性**：`1.07~1.14` 是「switch 版私有 VM vs computed-goto 版官方 VM」，
 比较本身不公平。换成同分发机制后，**纯算术路径是 0.93~1.04（打平甚至略快）**，
 差距全部落在表/调用/拼接的**语义实现质量**上，不在分发。
 
-### 18.12.3 E3：超指令融合——命中率 18.70%，但墙钟只换回 2~4%
+### E3：超指令融合——命中率 18.70%，但墙钟只换回 2~4%
 
 **需求面（真实语料 n-gram）**：`$WORK/luac551 -l -p` 扫 语料目录下全部 `.lua`
 （119 个文件，可编译 116，**568 个 proto，14893 条官方指令 / 14299 条私有指令**）。
-统计在**私有视图**（按 §17.3 丢弃 MMBIN*）上做，因为那才是被融合的指令流；边界规则与转译器逐条对齐
+统计在**私有视图**（按 〈MMBIN/MMBINI/MMBINK 丢弃安全〉 丢弃 MMBIN*）上做，因为那才是被融合的指令流；边界规则与转译器逐条对齐
 （不跨跳转目标 / proto 首条 / `LFALSESKIP` 的落点不算 / `EXTRAARG` 不作候选）。
 
 **top 30 2-gram（priv 视图，窗口 12596）**
@@ -2627,7 +2627,7 @@ AOT proto 在 Lua 栈上都不是 GC 对象**。`lua_tocfunction` 对 light 返�
 | MOVE+CALL+MOVE | 68 | 0.60% | | GETTABUP+LOADK+MOVE | 67 | 0.59% |
 | MOVE+CALL+CONCAT | 67 | 0.59% | | MOVE+CALL+GETTABUP | 67 | 0.59% |
 
-（raw 视图同表见 `results.txt` §3a；语料的 opcode 分布与 §18.10 完全一致：CALL 15.11%、
+（raw 视图同表见 `results.txt` 前文；语料的 opcode 分布与 〈切换频率度量：热子集+ESCAPE 可行性裁决〉 完全一致：CALL 15.11%、
 GETTABUP 11.23%、MOVE 9.41%、LOADK 9.39%、LOADI 6.61%、GETFIELD 5.88%。）
 
 **实现方式（关键设计）**：融合指令**不使用自己的字段**，而是把紧随的 1~2 个原始指令字读出来依次执行，
@@ -2672,7 +2672,7 @@ wb 23.5%、wcall/wself/wmod 同量级。
    **两者只差一次 dispatch 却差 16 个百分点 → 该差异是代码布局噪声，不是融合收益**
    （见 18.12.6-A）。所以 E3 的逐负载数字只能当上界看，整体取"每融合一条 ≈ 0.5~2%"。
 
-### 18.12.4 主表（跨 3 轮中位数；括号 = 跨轮 min–max）
+### 主表（跨 3 轮中位数；括号 = 跨轮 min–max）
 
 | 负载 | 官方 | 私有base(switch) | 私有+E2(cg) | 私有+E3(fuse) | 私有+E2+E3 |
 |---|---|---|---|---|---|
@@ -2688,7 +2688,7 @@ wb 23.5%、wcall/wself/wmod 同量级。
 | **表/调用均值** | — | 1.288 | 1.190 | 1.159 | **1.132** |
 | **8 负载均值** | — | 1.319 | 1.199 | 1.198 | **1.155** |
 
-### 18.12.5 E4：组合与上限（现实可达的 `R_priv` 下界）
+### E4：组合与上限（现实可达的 `R_priv` 下界）
 
 - **单负载最好**：`0.881`（wb，算术+分支）。
 - **最有利类别均值**（算术/分支三类）：**0.960**。
@@ -2698,7 +2698,7 @@ wb 23.5%、wcall/wself/wmod 同量级。
 
 而且这是**乐观侧**的下界：CALL 目前一律 ESCAPE 到官方（被调体跑官方 VM），
 CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**（仓库真实 `.lua` 因为这些，
-只能做静态命中率，跑不起来）。§17.5 预估补全后落 1.3~1.6，方向与本轮一致。
+只能做静态命中率，跑不起来）。〈性能〉 预估补全后落 1.3~1.6，方向与本轮一致。
 
 **再往上要什么（粗估收益 + 工作量，均为本探针口径外推）**
 
@@ -2708,14 +2708,14 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 | CONCAT（及表慢路径）语义对齐官方：去掉逐操作数 `__concat` 前置扫描与搬栈 | wstr 1.83 → ~1.05（+70%） | 2~3 人日 |
 | 常量槽去 `kmap` 间接 + 指令流顺序预取 | +1~3% | 1~2 人日 |
 | 融合加深（4~5 条一融）+ **profile 驱动**选型（代替静态 n-gram） | 18.7% 基础上再 +3~6% dispatch，按本轮换算 ≈ **+1~2% 墙钟** | 5~8 人日 |
-| 私有 CALL 帧（现在是 ESCAPE，属最乐观假设） | **负收益 −5~15%**（§17.5 的 1.3~1.6 主要就是这块） | 5~7 人日 |
+| 私有 CALL 帧（现在是 ESCAPE，属最乐观假设） | **负收益 −5~15%**（〈性能〉 的 1.3~1.6 主要就是这块） | 5~7 人日 |
 | 寄存器/常量槽置换（混淆项） | **实测 0**（86.0 vs 86.2 ms） | 0 |
 
 把全部正收益项加满（≈ +13~24%，乐观叠乘 ≈ **1.13 → 0.91~1.00**）需要 **20~33 人日**，
-且**尚未支付**补全语义的代价（CLOSURE/写表/for/GC 屏障/私有 CALL 帧，按 §17.6 是 13~15 人日、
-按 §17.5 会把比值推到 1.3~1.6）。**做完这些才可能碰到 0.98，且大概率摸不到。**
+且**尚未支付**补全语义的代价（CLOSURE/写表/for/GC 屏障/私有 CALL 帧，按 〈工程量估算〉 是 13~15 人日、
+按 〈性能〉 会把比值推到 1.3~1.6）。**做完这些才可能碰到 0.98，且大概率摸不到。**
 
-### 18.12.6 噪声与两个必须知道的现象
+### 噪声与两个必须知道的现象
 
 **A. 地址布局二分态（±2×，只在私有融合路径上）**：同一二进制、同一指令流，30 个独立进程里
 27 个 w0 `cg/fuse` 落在 64–66 ms，**3 个落在 124–125 ms（≈1.9×）**；官方引擎无此现象。
@@ -2726,9 +2726,9 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 **B. 构建间布局噪声 ±6~11%**：同源码同 flags，三次构建的私有 VM 在 w0 上是 86 / 91 / 96 ms。
 所以 `1.07` 与 `1.10` 这种量级的差别单机单次不可分辨；判定必须看 ≥3 轮中位数 + 跨类均值。
 
-### 18.12.7 判定（实测口径，不打折）
+### 判定（实测口径，不打折）
 
-判定门槛（§18.11.3 已算好）：`R_priv ≤ 0.980` 才算「不拖慢」；`≤ 0.92` 才进 10% 混合红线。
+判定门槛（〈重算成本模型〉 已算好）：`R_priv ≤ 0.980` 才算「不拖慢」；`≤ 0.92` 才进 10% 混合红线。
 
 | 门槛 | 本轮实测 | 结论 |
 |---|---|---|
@@ -2747,7 +2747,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 - 以「提速」为目标：任何形态都是净变慢（混合代码 +13~16%），且天花板被语义实现质量锁死，
   与融合/ESCAPE 做得怎么样无关。
 - 以「混淆第三层」为目标：要付的代价是 **+13~16%（混合代码）**，最坏（字符串/拼接密集）+83%；
-  若坚持补全语义做成生产形态，按 §17.5 口径是 **+30~60%**。这不是"摩擦级"代价，
+  若坚持补全语义做成生产形态，按 〈性能〉 口径是 **+30~60%**。这不是"摩擦级"代价，
   而 13~15 人日买到的仍然是一张「能下断点就能读的 opcode→语义对照表」（既有裁决 已定性）。
 - **本轮唯一可回收的资产**（与第三层不绑定，建议单独评估，各 0~3 人日）：
   ① 官方本来就是 computed goto（别再指望分发反超）；② 槽置换混淆近零成本（可放心保留/加强）；
@@ -2756,7 +2756,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 
 **预算建议**：把原计划的 13~15 人日**退回 bvmp 的控制流/常量强化**（既有裁决 的结论不变）。
 
-### 18.12.8 本轮未覆盖 / 已知限制（登记）
+### 本轮未覆盖 / 已知限制（登记）
 
 1. **CALL 一律 ESCAPE 到官方**（被调体跑官方 VM）→ call-heavy 的 `R_priv` 偏乐观；私有 CALL 帧未实现。
 2. 无 CLOSURE/upvalue 捕获、无写表（NEWTABLE/SETFIELD/SETTABUP）、无 for 循环（FORPREP/FORLOOP）、
@@ -2764,7 +2764,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
    覆盖度的硬数字（`tools/coverage.py`）：私有 VM 覆盖语料 **80.03%** 的指令，
    **91%（108/119）的 `.lua` 文件至少含 1 条未覆盖 opcode**；未覆盖 top：
    CLOSURE 3.16%、GETUPVAL 2.75%、NEWTABLE 1.76%、EXTRAARG 1.76%、SETFIELD 1.69%、LEN 1.32%、
-   SETTABLE 1.16%、EQK 0.77%、FORPREP/FORLOOP 各 0.71%——与 §17.6 的 13~15 人日清单一致。
+   SETTABLE 1.16%、EQK 0.77%、FORPREP/FORLOOP 各 0.71%——与 〈工程量估算〉 的 13~15 人日清单一致。
 3. 静态均权、无 profile：真实程序权重更偏 CALL/GETTABUP，即更接近"表/调用"那一列（1.13）。
 4. `wstr` 1.83 是原型 `CONCAT` 自带缺陷（逐操作数查 `__concat` 的前置循环 + 搬栈），非融合问题，未修。
 5. host x86-64 WSL2 单机；arm64 真机需用同一 `run.sh` 复测替换本表。
@@ -2779,7 +2779,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 关闭态与改动前**逐字节相同**（硬基线，证据见每节）。**fork 零改动**（`jni/lua`
 全树 sha256 前后不变：`a7def6ef…e3fb06`；`luac_fork551` 同参数 dump 4 载荷 `cmp` 全 0）。
 
-### P0-4 upvalue 调试名残渣（`--rand-upnames`）
+### upvalue 调试名残渣（`--rand-upnames`）
 
 - **问题**：`Proto.upvalues[i].name` 保留源码变量名（`self`/`MODULE`/`cfg`/`ctx`/`opts`…），
   经 AOT 的 `L2C_UPNAMES` 名池与 `luaU_dump(strip=0)` 的 blob 落进二进制字符串表 ——
@@ -2824,7 +2824,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
   业务按名依赖需自行确认（这正是门控只拦 `--debug-shim` 的由来）；③dump 路径的
   **局部变量名（locvars）** 未处理（只换了 upvalue 名），登记待接。
 
-### P0-6 tracefs 字面量并入 guard 串池（`--gs-ext`）
+### tracefs 字面量并入 guard 串池（`--gs-ext`）
 
 - **问题**：`guard_div`/anti_hook 的 tracefs 探针使能检查里还有三段明文常量没进池：
   `EVBASE[2]` = `/sys/kernel/tracing/events/`、`/sys/kernel/debug/tracing/events/`，
@@ -2891,7 +2891,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 `poc/CMakeLists.txt` + `-DLUA_SRC=jni/lua`，
 `lua2c --version` 自证 `protect_flags=0x03 / protect_key=0x89abcdef`（不变）。
 
-### P1-9 kidx：kstream 索引置换（`--bvmp=…,kidx`）
+### kidx：kstream 索引置换（`--bvmp=…,kidx`）
 
 - **问题**：kstream 密钥流按 per-proto 预计算表 `Proto.bvmp_ks` 存放，取用按指令序号
   线性索引 —— 「表第 i 项 = 第 i 条指令的密钥」本身就是可对齐的指纹：逆出一张表就能
@@ -2945,7 +2945,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
   落在 dump 里可读、算法公开 → 能拿到盐的一方仍可全量重建（kidx 提高的是「表的线性对齐」
   成本，不是密码学强度）；② kperm 表 +4B/槽（相对 ent 8B/槽 +50%）。
 
-### P1-13 错误消息白名单子集（`L2C_EMSG_*` 槽位）
+### 错误消息白名单子集（`L2C_EMSG_*` 槽位）
 
 - **问题**：fork 的 `attempt to …` / `bad argument …` / `stack overflow` 都是 Lua 官方原文，
   等于免费提供「这是 Lua 5.x」+ 精确版本定位。
@@ -3019,9 +3019,9 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 子种子 = `SHA256(LE64(LC_SEED) ‖ factor)[0..8]` 小端（与 `l2c_subseed` 同算法，构建脚本内
 `l2b_subseed` 内联实现）。三者都要 `LC_SEED`；缺失 `exit 2`（不静默）。
 
-### P1-14 链接器布局随机化
+### 链接器布局随机化
 
-- **做法**：`§3c` 由 `link.order` 子种子做 Fisher-Yates，产出 38 个函数（10 既有锚点 +
+- **做法**：`前文` 由 `link.order` 子种子做 Fisher-Yates，产出 38 个函数（10 既有锚点 +
   10 扩面候选 + `react_*`/`hook_stage_*`/`emu_ck_*` 等守卫函数）的乱序文件
   `$WORK/…/link_order_<seed>.txt`；`jni/CMakeLists.txt` **只给 `luajava` 目标**加
   `-Wl,--symbol-ordering-file=<file>` 与 `-Wl,--no-fatal-warnings`。
@@ -3050,7 +3050,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
   但两遍同布局 ⇒ 自检恒成立；③lld 的 ordering 按符号名匹配（对 static/内部化符号
   实测生效，与全局符号一致）。
 
-### P1-15 锚点子集随机化
+### 锚点子集随机化
 
 - **做法**：候选池 20 = 既有 10 + 10（`l2c_react_on_hit/tick/kill/degrade_consts`、
   `l2c_hook_stage_{tracefs,libc,anon}`、`l2c_emu_ck_{arch,kernel,qemu}`）。
@@ -3071,7 +3071,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
 - **残留**：候选池含 pass 相关函数，非守卫构建下“选中数≠校验段数”（日志可见）；
   若要“选中即覆盖”，需按 pass 组合裁剪候选池（登记，未做）。
 
-### P1-16 阈值随机化
+### 阈值随机化
 
 盘点 `inline_rt.h` guard/reaction/integrity 数值常量后，只随机化**缓冲/时限类** 7 个；
 **判据语义常量一律不动**。
@@ -3152,7 +3152,7 @@ CLOSURE / 写表 / for 循环 / GC 屏障 / 私有 CALL 帧**全部没实现**�
    预处理证据替代。
 4. `seedemit` 的四参“单因素头”模式目前只服务 P1-14/16；P0 两参模式输出逐字节不变
    （`.bak` 对照构建证明）。
-### P1-B 收尾裁决（reviewer，2026-12-08）
+### 收尾裁决（reviewer，2026-12-08）
 
 reviewer 复核确认关闭态/protect key/阈值字节扫描/fork 双树全 SAME 后，两项裁决并已执行：
 
