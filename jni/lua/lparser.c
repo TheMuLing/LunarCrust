@@ -1,0 +1,3118 @@
+/*
+** $Id: lparser.c $
+** Lua Parser
+** See Copyright Notice in lua.h
+*/
+
+#define lparser_c
+#define LUA_CORE
+
+#include "lprefix.h"
+
+
+#include <limits.h>
+#include <string.h>
+
+#include "lua.h"
+
+#include "lcode.h"
+#include "ldebug.h"
+#include "ldo.h"
+#include "lfunc.h"
+#include "llex.h"
+#include "lmem.h"
+#include "lobject.h"
+#include "lopcodes.h"
+#include "lparser.h"
+#include "lstate.h"
+#include "lstring.h"
+#include "ltable.h"
+
+/* 从 llex.c 引用 token 表 */
+extern const char *const luaX_tokens[];
+
+
+/* maximum number of local variables per function (must be smaller
+   than 250, due to the bytecode format) */
+#define MAXVARS        200
+
+
+#define hasmultret(k)        ((k) == VCALL || (k) == VVARARG)
+
+
+/* because all strings are unified by the scanner, the parser
+   can use pointer equality for string equality */
+#define eqstr(a, b)    ((a) == (b))
+
+
+/*
+** nodes for block list (list of active blocks)
+*/
+typedef struct BlockCnt {
+    struct BlockCnt *previous;  /* chain */
+    int firstlabel;  /* index of first label in this block */
+    int firstgoto;  /* index of first pending goto in this block */
+    lu_byte nactvar;  /* # active locals outside the block */
+    lu_byte upval;  /* true if some variable in the block is an upvalue */
+    lu_byte isloop;  /* true if 'block' is a loop */
+    lu_byte insidetbc;  /* true if inside the scope of a to-be-closed var. */
+} BlockCnt;
+
+
+/*
+** prototypes for recursive non-terminal functions
+*/
+static void statement(LexState *ls);
+
+static void expr(LexState *ls, expdesc *v);
+
+static void retstat(LexState *ls);
+
+static void buildglobal(LexState *ls, TString *varname, expdesc *var);
+
+static int new_varkind(LexState *ls, TString *name, lu_byte kind);
+
+static void trystat(LexState *ls, int line);
+
+static void Block(LexState *ls, int *target);
+
+static void block(LexState *ls);
+
+static l_noret error_expected(LexState *ls, int token) {
+    luaX_syntaxerror(ls,
+                     luaO_pushfstring(ls->L, "%s expected", luaX_token2str(ls, token)));
+}
+
+static void primaryexp(LexState *ls, expdesc *v);
+
+static void fieldsel(LexState *ls, expdesc *v);
+
+static void yindex(LexState *ls, expdesc *v);
+
+static void deferstat(LexState *ls, int line);
+
+static l_noret errorlimit(FuncState *fs, int limit, const char *what) {
+    lua_State *L = fs->ls->L;
+    const char *msg;
+    int line = fs->f->linedefined;
+    const char *where = (line == 0)
+                        ? "main function"
+                        : luaO_pushfstring(L, "function at line %d", line);
+    msg = luaO_pushfstring(L, "too many %s (limit is %d) in %s",
+                           what, limit, where);
+    luaX_syntaxerror(fs->ls, msg);
+}
+
+
+static void checklimit(FuncState *fs, int v, int l, const char *what) {
+    if (v > l) errorlimit(fs, l, what);
+}
+
+
+/*
+** Test whether next token is 'c'; if so, skip it.
+*/
+static int testnext(LexState *ls, int c) {
+    if (ls->t.token == c) {
+        luaX_next(ls);
+        return 1;
+    } else return 0;
+}
+
+static int testtoken(LexState *ls, int c) {
+    if (ls->t.token == c) {
+        return 1;
+    } else return 0;
+}
+
+/*
+** Check that next token is 'c'.
+*/
+static void check(LexState *ls, int c) {
+    if (ls->t.token != c)
+        error_expected(ls, c);
+}
+
+
+/*
+** Check that next token is 'c' and skip it.
+*/
+static void checknext(LexState *ls, int c) {
+    check(ls, c);
+    luaX_next(ls);
+}
+
+
+#define check_condition(ls, c, msg)    { if (!(c)) luaX_syntaxerror(ls, msg); }
+
+
+/*
+** Check that next token is 'what' and skip it. In case of error,
+** raise an error that the expected 'what' should match a 'who'
+** in line 'where' (if that is not the current line).
+*/
+static void check_match(LexState *ls, int what, int who, int where) {
+    if (l_unlikely(!testnext(ls, what))) {
+        if (where == ls->linenumber)  /* all in the same line? */
+            error_expected(ls, what);  /* do not need a complex message */
+        else {
+            luaX_syntaxerror(ls, luaO_pushfstring(ls->L,
+                                                  "%s expected (to close %s at line %d)",
+                                                  luaX_token2str(ls, what), luaX_token2str(ls, who),
+                                                  where));
+        }
+    }
+}
+
+
+static TString *str_checkname(LexState *ls) {
+    TString *ts;
+    check(ls, TK_NAME);
+    ts = ls->t.seminfo.ts;
+    luaX_next(ls);
+    return ts;
+}
+
+
+static void init_exp(expdesc *e, expkind k, int i) {
+    e->f = e->t = NO_JUMP;
+    e->k = k;
+    e->u.info = i;
+}
+
+
+static void codestring(expdesc *e, TString *s) {
+    e->f = e->t = NO_JUMP;
+    e->k = VKSTR;
+    e->u.strval = s;
+}
+
+
+static void codename(LexState *ls, expdesc *e) {
+    codestring(e, str_checkname(ls));
+}
+
+
+/*
+** Register a new local variable in the active 'Proto' (for debug
+** information).
+*/
+static int registerlocalvar(LexState *ls, FuncState *fs, TString *varname) {
+    Proto *f = fs->f;
+    int oldsize = f->sizelocvars;
+    luaM_growvector(ls->L, f->locvars, fs->ndebugvars, f->sizelocvars,
+                    LocVar, SHRT_MAX, "local variables");
+    while (oldsize < f->sizelocvars)
+        f->locvars[oldsize++].varname = NULL;
+    f->locvars[fs->ndebugvars].varname = varname;
+    f->locvars[fs->ndebugvars].startpc = fs->pc;
+    luaC_objbarrier(ls->L, f, varname);
+    return fs->ndebugvars++;
+}
+
+
+/*
+** Create a new local variable with the given 'name'. Return its index
+** in the function.
+*/
+static int new_localvar(LexState *ls, TString *name) {
+    lua_State *L = ls->L;
+    FuncState *fs = ls->fs;
+    Dyndata *dyd = ls->dyd;
+    Vardesc *var;
+    checklimit(fs, dyd->actvar.n + 1 - fs->firstlocal,
+               MAXVARS, "local variables");
+    luaM_growvector(L, dyd->actvar.arr, dyd->actvar.n + 1,
+                    dyd->actvar.size, Vardesc, USHRT_MAX, "local variables");
+    var = &dyd->actvar.arr[dyd->actvar.n++];
+    var->vd.kind = VDKREG;  /* default */
+    var->vd.name = name;
+    return dyd->actvar.n - 1 - fs->firstlocal;
+}
+
+#define new_localvarliteral(ls, v) \
+    new_localvar(ls,  \
+      luaX_newstring(ls, "" v, (sizeof(v)/sizeof(char)) - 1));
+
+
+/*
+** Return the "variable description" (Vardesc) of a given variable.
+** (Unless noted otherwise, all variables are referred to by their
+** compiler indices.)
+*/
+static Vardesc *getlocalvardesc(FuncState *fs, int vidx) {
+    return &fs->ls->dyd->actvar.arr[fs->firstlocal + vidx];
+}
+
+
+/*
+** Convert 'nvar', a compiler index level, to its corresponding
+** register. For that, search for the highest variable below that level
+** that is in a register and uses its register index ('ridx') plus one.
+*/
+static int reglevel(FuncState *fs, int nvar) {
+    while (nvar-- > 0) {
+        Vardesc *vd = getlocalvardesc(fs, nvar);  /* get previous variable */
+        if (varinreg(vd))  /* is in a register? */
+            return vd->vd.ridx + 1;
+    }
+    return 0;  /* no variables in registers */
+}
+
+
+/*
+** Return the number of variables in the register stack for the given
+** function.
+*/
+int luaY_nvarstack(FuncState *fs) {
+    return reglevel(fs, fs->nactvar);
+}
+
+
+/*
+** Get the debug-information entry for current variable 'vidx'.
+*/
+static LocVar *localdebuginfo(FuncState *fs, int vidx) {
+    Vardesc *vd = getlocalvardesc(fs, vidx);
+    if (vd->vd.kind == RDKCTC)
+        return NULL;  /* no debug info. for constants */
+    else {
+        int idx = vd->vd.pidx;
+        lua_assert(idx < fs->ndebugvars);
+        return &fs->f->locvars[idx];
+    }
+}
+
+
+/*
+** Create an expression representing variable 'vidx'
+*/
+static void init_var(FuncState *fs, expdesc *e, int vidx) {
+    e->f = e->t = NO_JUMP;
+    e->k = VLOCAL;
+    e->u.var.vidx = vidx;
+    e->u.var.ridx = getlocalvardesc(fs, vidx)->vd.ridx;
+}
+
+
+/*
+** Raises an error if variable described by 'e' is read only
+*/
+static void check_readonly(LexState *ls, expdesc *e) {
+    FuncState *fs = ls->fs;
+    TString *varname = NULL;  /* to be set if variable is const */
+    switch (e->k) {
+        case VCONST: {
+            varname = ls->dyd->actvar.arr[e->u.info].vd.name;
+            break;
+        }
+        case VLOCAL: {
+            Vardesc *vardesc = getlocalvardesc(fs, e->u.var.vidx);
+            if (vardesc->vd.kind != VDKREG)  /* not a regular variable? */
+                varname = vardesc->vd.name;
+            break;
+        }
+        case VUPVAL: {
+            Upvaldesc *up = &fs->f->upvalues[e->u.info];
+            if (up->kind != VDKREG)
+                varname = up->name;
+            break;
+        }
+        default:
+            return;  /* other cases cannot be read-only */
+    }
+    if (varname) {
+        const char *msg = luaO_pushfstring(ls->L,
+                                           "attempt to assign to const variable '%s'",
+                                           getstr(varname));
+        luaK_semerror(ls, msg);  /* error */
+    }
+}
+
+
+/*
+** Start the scope for the last 'nvars' created variables.
+*/
+static void adjustlocalvars(LexState *ls, int nvars) {
+    FuncState *fs = ls->fs;
+    int reglevel = luaY_nvarstack(fs);
+    int i;
+    for (i = 0; i < nvars; i++) {
+        int vidx = fs->nactvar++;
+        Vardesc *var = getlocalvardesc(fs, vidx);
+        var->vd.ridx = reglevel++;
+        var->vd.pidx = registerlocalvar(ls, fs, var->vd.name);
+    }
+}
+
+
+/*
+** Close the scope for all variables up to level 'tolevel'.
+** (debug info.)
+*/
+static void removevars(FuncState *fs, int tolevel) {
+    fs->ls->dyd->actvar.n -= (fs->nactvar - tolevel);
+    while (fs->nactvar > tolevel) {
+        LocVar *var = localdebuginfo(fs, --fs->nactvar);
+        if (var)  /* does it have debug information? */
+            var->endpc = fs->pc;
+    }
+}
+
+
+/*
+** Search the upvalues of the function 'fs' for one
+** with the given 'name'.
+*/
+static int searchupvalue(FuncState *fs, TString *name) {
+    int i;
+    Upvaldesc *up = fs->f->upvalues;
+    for (i = 0; i < fs->nups; i++) {
+        if (eqstr(up[i].name, name)) return i;
+    }
+    return -1;  /* not found */
+}
+
+
+static Upvaldesc *allocupvalue(FuncState *fs) {
+    Proto *f = fs->f;
+    int oldsize = f->sizeupvalues;
+    checklimit(fs, fs->nups + 1, MAXUPVAL, "upvalues");
+    luaM_growvector(fs->ls->L, f->upvalues, fs->nups, f->sizeupvalues,
+                    Upvaldesc, MAXUPVAL, "upvalues");
+    while (oldsize < f->sizeupvalues)
+        f->upvalues[oldsize++].name = NULL;
+    return &f->upvalues[fs->nups++];
+}
+
+
+static int newupvalue(FuncState *fs, TString *name, expdesc *v) {
+    Upvaldesc *up = allocupvalue(fs);
+    FuncState *prev = fs->prev;
+    if (v->k == VLOCAL) {
+        up->instack = 1;
+        up->idx = v->u.var.ridx;
+        up->kind = getlocalvardesc(prev, v->u.var.vidx)->vd.kind;
+        lua_assert(eqstr(name, getlocalvardesc(prev, v->u.var.vidx)->vd.name));
+    } else {
+        up->instack = 0;
+        up->idx = cast_byte(v->u.info);
+        up->kind = prev->f->upvalues[v->u.info].kind;
+        lua_assert(eqstr(name, prev->f->upvalues[v->u.info].name));
+    }
+    up->name = name;
+    luaC_objbarrier(fs->ls->L, fs->f, name);
+    return fs->nups - 1;
+}
+
+
+/*
+** Look for an active local variable with the name 'n' in the
+** function 'fs'. If found, initialize 'var' with it and return
+** its expression kind; otherwise return -1.
+*/
+static int searchvar(FuncState *fs, TString *n, expdesc *var) {
+    int i;
+    for (i = cast_int(fs->nactvar) - 1; i >= 0; i--) {
+        Vardesc *vd = getlocalvardesc(fs, i);
+        if (eqstr(n, vd->vd.name)) {  /* found? */
+            if (vd->vd.kind == RDKCTC)  /* compile-time constant? */
+                init_exp(var, VCONST, fs->firstlocal + i);
+            else  /* real variable */
+                init_var(fs, var, i);
+            return var->k;
+        }
+    }
+    return -1;  /* not found */
+}
+
+
+/*
+** Mark block where variable at given level was defined
+** (to emit close instructions later).
+*/
+static void markupval(FuncState *fs, int level) {
+    BlockCnt *bl = fs->bl;
+    while (bl->nactvar > level)
+        bl = bl->previous;
+    bl->upval = 1;
+    fs->needclose = 1;
+}
+
+
+/*
+** Mark that current block has a to-be-closed variable.
+*/
+static void marktobeclosed(FuncState *fs) {
+    BlockCnt *bl = fs->bl;
+    bl->upval = 1;
+    bl->insidetbc = 1;
+    fs->needclose = 1;
+}
+
+
+/*
+** Find a variable with the given name 'n'. If it is an upvalue, add
+** this upvalue into all intermediate functions. If it is a global, set
+** 'var' as 'void' as a flag.
+*/
+static void singlevaraux(FuncState *fs, TString *n, expdesc *var, int base) {
+    if (fs == NULL)  /* no more levels? */
+        init_exp(var, VVOID, 0);  /* default is global */
+    else {
+        int v = searchvar(fs, n, var);  /* look up locals at current level */
+        if (v >= 0) {  /* found? */
+            if (v == VLOCAL && !base)
+                markupval(fs, var->u.var.vidx);  /* local will be used as an upval */
+        } else {  /* not found as local at current level; try upvalues */
+            int idx = searchupvalue(fs, n);  /* try existing upvalues */
+            if (idx < 0) {  /* not found? */
+                singlevaraux(fs->prev, n, var, 0);  /* try upper levels */
+                if (var->k == VLOCAL || var->k == VUPVAL)  /* local or upvalue? */
+                    idx = newupvalue(fs, n, var);  /* will be a new upvalue */
+                else  /* it is a global or a constant */
+                    return;  /* don't need to do anything at this level */
+            }
+            init_exp(var, VUPVAL, idx);  /* new or old upvalue */
+        }
+    }
+}
+
+
+/*
+** Find a variable with the given name 'n', handling global variables
+** too.
+*/
+static void singlevar(LexState *ls, expdesc *var) {
+    TString *varname = str_checkname(ls);
+    FuncState *fs = ls->fs;
+    singlevaraux(fs, varname, var, 1);
+    if (var->k == VVOID) {  /* global name? */
+        expdesc key;
+        singlevaraux(fs, ls->envn, var, 1);  /* get environment variable */
+        lua_assert(var->k != VVOID);  /* this one must exist */
+        codestring(&key, varname);  /* key is variable name */
+        luaK_indexed(fs, var, &key);  /* env[varname] */
+    }
+}
+
+
+/*
+** Adjust the number of results from an expression list 'e' with 'nexps'
+** expressions to 'nvars' values.
+*/
+static void adjust_assign(LexState *ls, int nvars, int nexps, expdesc *e) {
+    FuncState *fs = ls->fs;
+    int needed = nvars - nexps;  /* extra values needed */
+    luaK_checkstack(fs, needed);
+    if (hasmultret(e->k)) {  /* last expression has multiple returns? */
+        int extra = needed + 1;  /* discount last expression itself */
+        if (extra < 0)
+            extra = 0;
+        luaK_setreturns(fs, e, extra);  /* last exp. provides the difference */
+    } else {
+        if (e->k != VVOID)  /* at least one expression? */
+            luaK_exp2nextreg(fs, e);  /* close last expression */
+        if (needed > 0)  /* missing values? */
+            luaK_nil(fs, fs->freereg, needed);  /* complete with nils */
+    }
+    if (needed > 0)
+        luaK_reserveregs(fs, needed);  /* registers for extra values */
+    else  /* adding 'needed' is actually a subtraction */
+        fs->freereg = cast_byte(fs->freereg + needed);  /* remove extra values */
+}
+
+
+#define enterlevel(ls)    luaE_incCstack(ls->L)
+
+
+#define leavelevel(ls) ((ls)->L->nCcalls--)
+
+
+/*
+** Generates an error that a goto jumps into the scope of some
+** local variable.
+*/
+static l_noret jumpscopeerror(LexState *ls, Labeldesc *gt) {
+    const char *varname = getstr(getlocalvardesc(ls->fs, gt->nactvar)->vd.name);
+    const char *msg = "<goto %s> at line %d jumps into the scope of local '%s'";
+    msg = luaO_pushfstring(ls->L, msg, getstr(gt->name), gt->line, varname);
+    luaK_semerror(ls, msg);  /* raise the error */
+}
+
+
+/*
+** Solves the goto at index 'g' to given 'label' and removes it
+** from the list of pending gotos.
+** If it jumps into the scope of some variable, raises an error.
+*/
+static void solvegoto(LexState *ls, int g, Labeldesc *label) {
+    int i;
+    Labellist *gl = &ls->dyd->gt;  /* list of gotos */
+    Labeldesc *gt = &gl->arr[g];  /* goto to be resolved */
+    lua_assert(eqstr(gt->name, label->name));
+    if (l_unlikely(gt->nactvar < label->nactvar))  /* enter some scope? */
+        jumpscopeerror(ls, gt);
+    luaK_patchlist(ls->fs, gt->pc, label->pc);
+    for (i = g; i < gl->n - 1; i++)  /* remove goto from pending list */
+        gl->arr[i] = gl->arr[i + 1];
+    gl->n--;
+}
+
+
+/*
+** Search for an active label with the given name.
+*/
+static Labeldesc *findlabel(LexState *ls, TString *name) {
+    int i;
+    Dyndata *dyd = ls->dyd;
+    /* check labels in current function for a match */
+    for (i = ls->fs->firstlabel; i < dyd->label.n; i++) {
+        Labeldesc *lb = &dyd->label.arr[i];
+        if (eqstr(lb->name, name))  /* correct label? */
+            return lb;
+    }
+    return NULL;  /* label not found */
+}
+
+
+/*
+** Adds a new label/goto in the corresponding list.
+*/
+static int newlabelentry(LexState *ls, Labellist *l, TString *name,
+                         int line, int pc) {
+    int n = l->n;
+    luaM_growvector(ls->L, l->arr, n, l->size,
+                    Labeldesc, SHRT_MAX, "labels/gotos");
+    l->arr[n].name = name;
+    l->arr[n].line = line;
+    l->arr[n].nactvar = ls->fs->nactvar;
+    l->arr[n].close = 0;
+    l->arr[n].pc = pc;
+    l->n = n + 1;
+    return n;
+}
+
+
+static int newgotoentry(LexState *ls, TString *name, int line, int pc) {
+    return newlabelentry(ls, &ls->dyd->gt, name, line, pc);
+}
+
+
+/*
+** Solves forward jumps. Check whether new label 'lb' matches any
+** pending gotos in current block and solves them. Return true
+** if any of the gotos need to close upvalues.
+*/
+static int solvegotos(LexState *ls, Labeldesc *lb) {
+    Labellist *gl = &ls->dyd->gt;
+    int i = ls->fs->bl->firstgoto;
+    int needsclose = 0;
+    while (i < gl->n) {
+        if (eqstr(gl->arr[i].name, lb->name)) {
+            needsclose |= gl->arr[i].close;
+            solvegoto(ls, i, lb);  /* will remove 'i' from the list */
+        } else
+            i++;
+    }
+    return needsclose;
+}
+
+
+/*
+** Create a new label with the given 'name' at the given 'line'.
+** 'last' tells whether label is the last non-op statement in its
+** block. Solves all pending gotos to this new label and adds
+** a close instruction if necessary.
+** Returns true iff it added a close instruction.
+*/
+static int createlabel(LexState *ls, TString *name, int line,
+                       int last) {
+    FuncState *fs = ls->fs;
+    Labellist *ll = &ls->dyd->label;
+    int l = newlabelentry(ls, ll, name, line, luaK_getlabel(fs));
+    if (last) {  /* label is last no-op statement in the block? */
+        /* assume that locals are already out of scope */
+        ll->arr[l].nactvar = fs->bl->nactvar;
+    }
+    if (solvegotos(ls, &ll->arr[l])) {  /* need close? */
+        luaK_codeABC(fs, OP_CLOSE, luaY_nvarstack(fs), 0, 0);
+        return 1;
+    }
+    return 0;
+}
+
+
+/*
+** Adjust pending gotos to outer level of a block.
+*/
+static void movegotosout(FuncState *fs, BlockCnt *bl) {
+    int i;
+    Labellist *gl = &fs->ls->dyd->gt;
+    /* correct pending gotos to current block */
+    for (i = bl->firstgoto; i < gl->n; i++) {  /* for each pending goto */
+        Labeldesc *gt = &gl->arr[i];
+        /* leaving a variable scope? */
+        if (reglevel(fs, gt->nactvar) > reglevel(fs, bl->nactvar))
+            gt->close |= bl->upval;  /* jump may need a close */
+        gt->nactvar = bl->nactvar;  /* update goto level */
+    }
+}
+
+
+static void enterblock(FuncState *fs, BlockCnt *bl, lu_byte isloop) {
+    bl->isloop = isloop;
+    bl->nactvar = fs->nactvar;
+    bl->firstlabel = fs->ls->dyd->label.n;
+    bl->firstgoto = fs->ls->dyd->gt.n;
+    bl->upval = 0;
+    bl->insidetbc = (fs->bl != NULL && fs->bl->insidetbc);
+    bl->previous = fs->bl;
+    fs->bl = bl;
+    lua_assert(fs->freereg == luaY_nvarstack(fs));
+}
+
+
+/*
+** generates an error for an undefined 'goto'.
+*/
+static l_noret undefgoto(LexState *ls, Labeldesc *gt) {
+    const char *msg;
+    if (eqstr(gt->name, luaS_newliteral(ls->L, "break"))) {
+        msg = "break outside loop at line %d";
+        msg = luaO_pushfstring(ls->L, msg, gt->line);
+    } else {
+        msg = "no visible label '%s' for <goto> at line %d";
+        msg = luaO_pushfstring(ls->L, msg, getstr(gt->name), gt->line);
+    }
+    luaK_semerror(ls, msg);
+}
+
+
+static void leaveblock(FuncState *fs) {
+    BlockCnt *bl = fs->bl;
+    LexState *ls = fs->ls;
+    int hasclose = 0;
+    int stklevel = reglevel(fs, bl->nactvar);  /* level outside the block */
+    if (bl->isloop)  /* fix pending breaks? */
+        hasclose = createlabel(ls, luaS_newliteral(ls->L, "break"), 0, 0);
+    if (!hasclose && bl->previous && bl->upval)
+        luaK_codeABC(fs, OP_CLOSE, stklevel, 0, 0);
+    fs->bl = bl->previous;
+    removevars(fs, bl->nactvar);
+    lua_assert(bl->nactvar == fs->nactvar);
+    fs->freereg = stklevel;  /* free registers */
+    ls->dyd->label.n = bl->firstlabel;  /* remove local labels */
+    if (bl->previous)  /* inner block? */
+        movegotosout(fs, bl);  /* update pending gotos to outer block */
+    else {
+        if (bl->firstgoto < ls->dyd->gt.n)  /* pending gotos in outer block? */
+            undefgoto(ls, &ls->dyd->gt.arr[bl->firstgoto]);  /* error */
+    }
+}
+
+
+/*
+** adds a new prototype into list of prototypes
+*/
+static Proto *addprototype(LexState *ls) {
+    Proto *clp;
+    lua_State *L = ls->L;
+    FuncState *fs = ls->fs;
+    Proto *f = fs->f;  /* prototype of current function */
+    if (fs->np >= f->sizep) {
+        int oldsize = f->sizep;
+        luaM_growvector(L, f->p, fs->np, f->sizep, Proto *, MAXARG_Bx, "functions");
+        while (oldsize < f->sizep)
+            f->p[oldsize++] = NULL;
+    }
+    f->p[fs->np++] = clp = luaF_newproto(L);
+    luaC_objbarrier(L, f, clp);
+    return clp;
+}
+
+
+/*
+** codes instruction to create new closure in parent function.
+** The OP_CLOSURE instruction uses the last available register,
+** so that, if it invokes the GC, the GC knows which registers
+** are in use at that time.
+
+*/
+static void codeclosure(LexState *ls, expdesc *v) {
+    FuncState *fs = ls->fs->prev;
+    init_exp(v, VRELOC, luaK_codeABx(fs, OP_CLOSURE, 0, fs->np - 1));
+    luaK_exp2nextreg(fs, v);  /* fix it at the last register */
+}
+
+
+static void open_func(LexState *ls, FuncState *fs, BlockCnt *bl) {
+    Proto *f = fs->f;
+    fs->prev = ls->fs;  /* linked list of funcstates */
+    fs->ls = ls;
+    ls->fs = fs;
+    fs->pc = 0;
+    fs->previousline = f->linedefined;
+    fs->iwthabs = 0;
+    fs->lasttarget = 0;
+    fs->freereg = 0;
+    fs->nk = 0;
+    fs->nabslineinfo = 0;
+    fs->np = 0;
+    fs->nups = 0;
+    fs->ndebugvars = 0;
+    fs->nactvar = 0;
+    fs->needclose = 0;
+    fs->firstlocal = ls->dyd->actvar.n;
+    fs->firstlabel = ls->dyd->label.n;
+    fs->bl = NULL;
+    f->source = ls->source;
+    luaC_objbarrier(ls->L, f, f->source);
+    f->maxstacksize = 2;  /* registers 0/1 are always valid */
+    enterblock(fs, bl, 0);
+}
+
+
+static void close_func(LexState *ls) {
+    lua_State *L = ls->L;
+    FuncState *fs = ls->fs;
+    Proto *f = fs->f;
+    luaK_ret(fs, luaY_nvarstack(fs), 0);  /* final return */
+    leaveblock(fs);
+    lua_assert(fs->bl == NULL);
+    luaK_finish(fs);
+    luaM_shrinkvector(L, f->code, f->sizecode, fs->pc, Instruction);
+    luaM_shrinkvector(L, f->lineinfo, f->sizelineinfo, fs->pc, ls_byte);
+    luaM_shrinkvector(L, f->abslineinfo, f->sizeabslineinfo,
+                      fs->nabslineinfo, AbsLineInfo);
+    luaM_shrinkvector(L, f->k, f->sizek, fs->nk, TValue);
+    luaM_shrinkvector(L, f->p, f->sizep, fs->np, Proto *);
+    luaM_shrinkvector(L, f->locvars, f->sizelocvars, fs->ndebugvars, LocVar);
+    luaM_shrinkvector(L, f->upvalues, f->sizeupvalues, fs->nups, Upvaldesc);
+    ls->fs = fs->prev;
+    luaC_checkGC(L);
+}
+
+
+/*
+** Create a global variable with the given name.
+*/
+static void buildglobal(LexState *ls, TString *varname, expdesc *var) {
+    FuncState *fs = ls->fs;
+    expdesc key;
+    singlevaraux(fs, ls->envn, var, 1);  /* get environment variable */
+    lua_assert(var->k != VVOID);  /* this one must exist */
+    codestring(&key, varname);  /* key is variable name */
+    luaK_indexed(fs, var, &key);  /* env[varname] */
+}
+
+
+/*
+** Create a new variable with the given name and kind.
+** Return its index in the function.
+*/
+static int new_varkind(LexState *ls, TString *name, lu_byte kind) {
+    lua_State *L = ls->L;
+    FuncState *fs = ls->fs;
+    Dyndata *dyd = ls->dyd;
+    Vardesc *var;
+    checklimit(fs, dyd->actvar.n + 1 - fs->firstlocal,
+               MAXVARS, "local variables");
+    luaM_growvector(L, dyd->actvar.arr, dyd->actvar.n + 1,
+                    dyd->actvar.size, Vardesc, USHRT_MAX, "local variables");
+    var = &dyd->actvar.arr[dyd->actvar.n++];
+    var->vd.kind = kind;
+    var->vd.name = name;
+    return dyd->actvar.n - 1 - fs->firstlocal;
+}
+
+/*============================================================*/
+/* GRAMMAR RULES */
+/*============================================================*/
+
+
+/*
+** check whether current token is in the follow set of a block.
+** 'until' closes syntactical blocks, but do not close scope,
+** so it is handled in separate.
+*/
+static int block_follow(LexState *ls, int withuntil) {
+    switch (ls->t.token) {
+        case TK_ELSE:
+        case TK_ELSEIF:
+        case TK_END:
+        case TK_EOS:
+        case TK_CASE:
+        case TK_DEFAULT:
+        case TK_CATCH:
+        case TK_FINALLY:  /* 添加 try-catch-finally 语法 */
+            return 1;
+        case TK_UNTIL:
+            return withuntil;
+        default:
+            return 0;
+    }
+}
+
+
+static void statlist(LexState *ls) {
+    /* statlist -> { stat [';'] } */
+    while (!block_follow(ls, 1)) {
+        if (ls->t.token == TK_RETURN) {
+            statement(ls);
+            return;  /* 'return' must be last statement */
+        }
+        statement(ls);
+    }
+}
+
+
+static void fieldsel(LexState *ls, expdesc *v) {
+    /* fieldsel -> ['.' | ':'] NAME */
+    FuncState *fs = ls->fs;
+    expdesc key;
+    luaK_exp2anyregup(fs, v);
+    luaX_next(ls);  /* skip the dot or colon */
+    codename(ls, &key);
+    luaK_indexed(fs, v, &key);
+}
+
+
+static void yindex(LexState *ls, expdesc *v) {
+    /* index -> '[' expr ']' */
+    luaX_next(ls);  /* skip the '[' */
+    expr(ls, v);  /* 读取索引表达式 */
+    luaK_exp2val(ls->fs, v);
+
+    /* 检查是否跟着 ']' */
+    if (ls->t.token != ']') {
+        error_expected(ls, ']');
+    }
+    luaX_next(ls);  /* skip ']' */
+}
+
+
+/*
+** {======================================================================
+** Rules for Constructors
+** =======================================================================
+*/
+
+
+typedef struct ConsControl {
+    expdesc v;  /* last list item read */
+    expdesc *t;  /* table descriptor */
+    int nh;  /* total number of 'record' elements */
+    int na;  /* number of array elements already stored */
+    int tostore;  /* number of array elements pending to be stored */
+} ConsControl;
+
+
+static void recfield(LexState *ls, ConsControl *cc) {
+    /* recfield -> (NAME | '['exp']') = exp */
+    FuncState *fs = ls->fs;
+    int reg = ls->fs->freereg;
+    expdesc tab, key, val;
+    if (ls->t.token == TK_NAME) {
+        checklimit(fs, cc->nh, MAX_INT, "items in a constructor");
+        codename(ls, &key);
+    } else  /* ls->t.token == '[' */
+        yindex(ls, &key);
+    cc->nh++;
+    if (ls->t.token != '=' && ls->t.token != ':')
+        error_expected(ls, '=');
+    luaX_next(ls);
+    tab = *cc->t;
+    luaK_indexed(fs, &tab, &key);
+    expr(ls, &val);
+    luaK_storevar(fs, &tab, &val);
+    fs->freereg = reg;  /* free registers */
+}
+
+
+static void closelistfield(FuncState *fs, ConsControl *cc) {
+    if (cc->v.k == VVOID) return;  /* there is no list item */
+    luaK_exp2nextreg(fs, &cc->v);
+    cc->v.k = VVOID;
+    if (cc->tostore == LFIELDS_PER_FLUSH) {
+        luaK_setlist(fs, cc->t->u.info, cc->na, cc->tostore);  /* flush */
+        cc->na += cc->tostore;
+        cc->tostore = 0;  /* no more items pending */
+    }
+}
+
+
+static void lastlistfield(FuncState *fs, ConsControl *cc) {
+    if (cc->tostore == 0) return;
+    if (hasmultret(cc->v.k)) {
+        luaK_setmultret(fs, &cc->v);
+        luaK_setlist(fs, cc->t->u.info, cc->na, LUA_MULTRET);
+        cc->na--;  /* do not count last expression (unknown number of elements) */
+    } else {
+        if (cc->v.k != VVOID)
+            luaK_exp2nextreg(fs, &cc->v);
+        luaK_setlist(fs, cc->t->u.info, cc->na, cc->tostore);
+    }
+    cc->na += cc->tostore;
+}
+
+
+static void listfield(LexState *ls, ConsControl *cc) {
+    /* listfield -> exp */
+    expr(ls, &cc->v);
+    cc->tostore++;
+}
+
+
+static void field(LexState *ls, ConsControl *cc) {
+    /* field -> listfield | recfield */
+    switch (ls->t.token) {
+        case TK_NAME: {  /* may be 'listfield' or 'recfield' */
+            int lookahead = luaX_lookahead(ls);
+            if (lookahead != '=' && lookahead != ':')  /* expression? */
+                listfield(ls, cc);
+            else
+                recfield(ls, cc);
+            break;
+        }
+        case '[': {
+            recfield(ls, cc);
+            break;
+        }
+        default: {
+            listfield(ls, cc);
+            break;
+        }
+    }
+}
+
+
+static void constructor(LexState *ls, expdesc *t) {
+    /* constructor -> '{' [ field { sep field } [sep] ] '}'
+       sep -> ',' | ';' */
+    FuncState *fs = ls->fs;
+    int line = ls->linenumber;
+    int pc = luaK_codeABC(fs, OP_NEWTABLE, 0, 0, 0);
+    ConsControl cc;
+    luaK_code(fs, 0);  /* space for extra arg. */
+    cc.na = cc.nh = cc.tostore = 0;
+    cc.t = t;
+    init_exp(t, VNONRELOC, fs->freereg);  /* table will be at stack top */
+    luaK_reserveregs(fs, 1);
+    init_exp(&cc.v, VVOID, 0);  /* no value (yet) */
+    checknext(ls, '{');
+    do {
+        lua_assert(cc.v.k == VVOID || cc.tostore > 0);
+        if (ls->t.token == '}') break;
+        closelistfield(fs, &cc);
+        field(ls, &cc);
+    } while (testnext(ls, ',') || testnext(ls, ';'));
+    check_match(ls, '}', '{', line);
+    lastlistfield(fs, &cc);
+    luaK_settablesize(fs, pc, t->u.info, cc.na, cc.nh);
+}
+
+//static void constructor2 (LexState *ls, expdesc *t) {
+//  /* constructor -> '{' [ field { sep field } [sep] ] '}'
+//     sep -> ',' | ';' */
+//  FuncState *fs = ls->fs;
+//  int line = ls->linenumber;
+//  int pc = luaK_codeABC(fs, OP_NEWARRAY, 0, 0, 0);
+//  ConsControl cc;
+//  luaK_code(fs, 0);  /* space for extra arg. */
+//  cc.na = cc.nh = cc.tostore = 0;
+//  cc.t = t;
+//  init_exp(t, VNONRELOC, fs->freereg);  /* table will be at stack top */
+//  luaK_reserveregs(fs, 1);
+//  init_exp(&cc.v, VVOID, 0);  /* no value (yet) */
+//  checknext(ls, '[');
+//  do {
+//    lua_assert(cc.v.k == VVOID || cc.tostore > 0);
+//    if (ls->t.token == ']') break;
+//    closelistfield(fs, &cc);
+//    listfield(ls, &cc);
+//  } while (testnext(ls, ',') || testnext(ls, ';'));
+//  check_match(ls, ']', '[', line);
+//  lastlistfield(fs, &cc);
+//  luaK_setarraysize(fs, pc, t->u.info, cc.na, cc.nh);
+//}
+
+/* }====================================================================== */
+
+
+static void setvararg(FuncState *fs, int nparams) {
+    fs->f->is_vararg = 1;
+    luaK_codeABC(fs, OP_VARARGPREP, nparams, 0, 0);
+}
+
+
+static void parlist(LexState *ls) {
+    /* parlist -> [ {NAME ','} (NAME | '...') ] */
+    FuncState *fs = ls->fs;
+    Proto *f = fs->f;
+    int nparams = 0;
+    int isvararg = 0;
+    if (ls->t.token != ')') {  /* is 'parlist' not empty? */
+        do {
+            switch (ls->t.token) {
+                case TK_NAME: {
+                    new_localvar(ls, str_checkname(ls));
+                    nparams++;
+                    break;
+                }
+                case TK_DOTS: {
+                    luaX_next(ls);
+                    isvararg = 1;
+                    break;
+                }
+                default:
+                    luaX_syntaxerror(ls, "<name> or '...' expected");
+            }
+        } while (!isvararg && testnext(ls, ','));
+    }
+    adjustlocalvars(ls, nparams);
+    f->numparams = cast_byte(fs->nactvar);
+    if (isvararg)
+        setvararg(fs, f->numparams);  /* declared vararg */
+    luaK_reserveregs(fs, fs->nactvar);  /* reserve registers for parameters */
+}
+
+
+static void body(LexState *ls, expdesc *e, int ismethod, int line) {
+    /* body ->  '(' parlist ')' block END */
+    FuncState new_fs;
+    BlockCnt bl;
+    new_fs.f = addprototype(ls);
+    new_fs.f->linedefined = line;
+    open_func(ls, &new_fs, &bl);
+    checknext(ls, '(');
+    if (ismethod) {
+        new_localvarliteral(ls, "self");  /* create 'self' parameter */
+        adjustlocalvars(ls, 1);
+    }
+    parlist(ls);
+    checknext(ls, ')');
+    statlist(ls);
+    new_fs.f->lastlinedefined = ls->linenumber;
+    check_match(ls, TK_END, TK_FUNCTION, line);
+    codeclosure(ls, e);
+    close_func(ls);
+}
+
+
+static void lambda_parlist(LexState *ls) {
+    /* lambda_parlist -> '(' [ param { ',' param } ] ')' */
+    /* lambda_parlist -> [ param { ',' param } ] */
+    if (testnext(ls, '(')) {
+        parlist(ls);
+        checknext(ls, ')');
+        return;
+    }
+    FuncState *fs = ls->fs;
+    Proto *f = fs->f;
+    int nparams = 0;
+    f->is_vararg = 0;
+    if (ls->t.token == TK_NAME || ls->t.token == TK_DOTS) {
+        do {
+            switch (ls->t.token) {
+                case TK_NAME: {  /* param -> NAME */
+                    new_localvar(ls, str_checkname(ls));
+                    nparams++;
+                    break;
+                }
+                case TK_DOTS: {  /* param -> '...' */
+                    luaX_next(ls);
+                    f->is_vararg = 1;
+                    break;
+                }
+                default:
+                    luaX_syntaxerror(ls, "<name> or '...' expected");
+            }
+        } while (!f->is_vararg && testnext(ls, ','));
+    }
+    adjustlocalvars(ls, nparams);
+    f->numparams = cast_byte(fs->nactvar);
+    luaK_reserveregs(fs, fs->nactvar);  /* reserve register for parameters */
+}
+
+
+static void lambda_body(LexState *ls, expdesc *e, int line) {
+    FuncState new_fs;
+    BlockCnt bl;
+    new_fs.f = addprototype(ls);
+    new_fs.f->linedefined = line;
+    open_func(ls, &new_fs, &bl);
+    lambda_parlist(ls);                     /* 解析参数列表 */
+
+    /* 根据下一个 token 决定箭头类型 */
+    if (testnext(ls, TK_DARROW)) {          /* '=>' 形式 */
+        if (testnext(ls, TK_DO)) {          /* 块体：=> do ... end */
+            block(ls);                      /* 解析块内语句 */
+            check_match(ls, TK_END, TK_DO, ls->linenumber); /* 消耗 end */
+        } else {                             /* 表达式体：=> expr */
+            expdesc ret_exp;
+            expr(ls, &ret_exp);
+            luaK_exp2nextreg(ls->fs, &ret_exp);
+            luaK_ret(ls->fs, ret_exp.u.info, 1);
+        }
+    } else if (testnext(ls, TK_MEAN)) {     /* '->' 形式 */
+        if (testnext(ls, TK_DO)) {          /* 块体：-> do ... end */
+            block(ls);
+            check_match(ls, TK_END, TK_DO, ls->linenumber);
+        } else {                             /* 表达式体：-> expr */
+            expdesc ret_exp;
+            expr(ls, &ret_exp);
+            luaK_exp2nextreg(ls->fs, &ret_exp);
+            luaK_ret(ls->fs, ret_exp.u.info, 1);
+        }
+    } else {
+        luaX_syntaxerror(ls, "expected '->' or '=>' after lambda parameters");
+    }
+
+    new_fs.f->lastlinedefined = ls->linenumber;
+    codeclosure(ls, e);
+    close_func(ls);
+}
+
+
+static int explist(LexState *ls, expdesc *v) {
+    /* explist -> expr { ',' expr } */
+    int n = 1;  /* at least one expression */
+    expr(ls, v);
+    while (testnext(ls, ',')) {
+        luaK_exp2nextreg(ls->fs, v);
+        expr(ls, v);
+        n++;
+    }
+    return n;
+}
+
+
+static void funcargs(LexState *ls, expdesc *f, int line) {
+    FuncState *fs = ls->fs;
+    expdesc args;
+    int base, nparams;
+    switch (ls->t.token) {
+        case '(': {  /* funcargs -> '(' [ explist ] ')' */
+            luaX_next(ls);
+            if (ls->t.token == ')')  /* arg list is empty? */
+                args.k = VVOID;
+            else {
+                explist(ls, &args);
+                if (hasmultret(args.k))
+                    luaK_setmultret(fs, &args);
+            }
+            check_match(ls, ')', '(', line);
+            break;
+        }
+        case '{': {  /* funcargs -> constructor */
+            constructor(ls, &args);
+            break;
+        }
+        case TK_STRING: {  /* funcargs -> STRING */
+            codestring(&args, ls->t.seminfo.ts);
+            luaX_next(ls);  /* must use 'seminfo' before 'next' */
+            break;
+        }
+        default: {
+            luaX_syntaxerror(ls, "function arguments expected");
+        }
+    }
+    lua_assert(f->k == VNONRELOC);
+    base = f->u.info;  /* base register for call */
+    if (hasmultret(args.k))
+        nparams = LUA_MULTRET;  /* open call */
+    else {
+        if (args.k != VVOID)
+            luaK_exp2nextreg(fs, &args);  /* close last argument */
+        nparams = fs->freereg - (base + 1);
+    }
+    init_exp(f, VCALL, luaK_codeABC(fs, OP_CALL, base, nparams + 1, 2));
+    luaK_fixline(fs, line);
+    fs->freereg = base + 1;  /* call remove function and arguments and leaves
+                            (unless changed) one result */
+}
+
+
+/*
+** {======================================================================
+** Expression parsing
+** =======================================================================
+*/
+
+
+static void primaryexp(LexState *ls, expdesc *v) {
+    /* primaryexp -> NAME | '(' expr ')' */
+    switch (ls->t.token) {
+        case '(': {
+            int line = ls->linenumber;
+            luaX_next(ls);
+            expr(ls, v);
+            check_match(ls, ')', '(', line);
+            luaK_dischargevars(ls->fs, v);
+            return;
+        }
+        case TK_NAME: {
+            singlevar(ls, v);
+            return;
+        }
+        default: {
+            luaX_syntaxerror(ls, "unexpected symbol");
+        }
+    }
+}
+
+
+static void suffixedexp(LexState *ls, expdesc *v) {
+    /* suffixedexp ->
+         primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs | funcargs | '|>' suffixedexp } */
+    FuncState *fs = ls->fs;
+    int line = ls->linenumber;
+    primaryexp(ls, v);
+
+    for (;;) {
+        switch (ls->t.token) {
+            case '.': {  /* fieldsel */
+                fieldsel(ls, v);
+                break;
+            }
+            case '[': {  /* '[' exp ']' */
+                expdesc key;
+                luaK_exp2anyregup(fs, v);  /* 确保表格在寄存器中 */
+                yindex(ls, &key);  /* 读取索引表达式 */
+                luaK_indexed(fs, v, &key);  /* 生成索引代码 */
+                break;
+            }
+            case ':': {  /* ':' NAME funcargs */
+                /* 如果处于三元运算符上下文中（需要匹配 ':'），不要处理方法调用 */
+                if (ls->ternary_nest > 0) {
+                    return;  /* 返回，让上层三元运算符处理这个 ':' */
+                }
+
+                expdesc key;
+                luaX_next(ls);
+                codename(ls, &key);
+                luaK_self(fs, v, &key);
+                funcargs(ls, v, line);
+                break;
+            }
+            case '(':
+            case TK_STRING:
+            case '{': {  /* funcargs */
+                luaK_exp2nextreg(fs, v);
+                funcargs(ls, v, line);
+                break;
+            }
+            case TK_OPTDOT: {  /* ?. */
+                int line = ls->linenumber;
+                luaX_next(ls);  /* skip ?. */
+                if (ls->t.token == '[') {                /* 可选索引 ?.[ */
+                    expdesc key;
+                    luaX_next(ls);  /* skip '[' */
+                    expr(ls, &key);
+                    check_match(ls, ']', '[', line);     /* 消耗 ']' */
+                    luaK_optindex(ls->fs, v, &key, line);
+                } else if (ls->t.token == '(') {         /* 可选调用 ?.( */
+                    /*
+                    ** callee 为假值时整体取 nil，实参一律不求值：
+                    **   TEST  r_callee, 0   ; 假值不跳过下一条
+                    **   JMP   L_nil
+                    **   ...实参...
+                    **   CALL  r_callee, nargs+1, 2
+                    **   JMP   L_end
+                    ** L_nil:
+                    **   LOADNIL r_callee
+                    ** L_end:
+                    ** 跳转先于实参生成，所以 nil 分支不会执行任何副作用。
+                    */
+                    FuncState *fs = ls->fs;
+                    luaK_exp2nextreg(fs, v);          /* callee 落到栈顶 */
+                    int r_callee = v->u.info;
+                    int jf = luaK_optcalltest(fs, r_callee);
+                    funcargs(ls, v, line);            /* 实参 + OP_CALL，结果落回 r_callee */
+                    int end_jump = luaK_jump(fs);
+                    luaK_patchtohere(fs, jf);
+                    luaK_nil(fs, r_callee, 1);
+                    luaK_patchtohere(fs, end_jump);
+                    v->k = VNONRELOC;
+                    v->u.info = r_callee;
+                } else {                                  /* 可选字段 ?.name */
+                    expdesc key;
+                    codename(ls, &key);
+                    luaK_optfield(ls->fs, v, &key, line);
+                }
+                break;
+            }
+            default:
+                return;
+        }
+    }
+}
+
+
+static void simpleexp(LexState *ls, expdesc *v) {
+    /* simpleexp -> FLT | INT | STRING | NIL | TRUE | FALSE | ... |
+                    constructor | FUNCTION body | suffixedexp */
+    switch (ls->t.token) {
+        case TK_FLT: {
+            init_exp(v, VKFLT, 0);
+            v->u.nval = ls->t.seminfo.r;
+            break;
+        }
+        case TK_INT: {
+            init_exp(v, VKINT, 0);
+            v->u.ival = ls->t.seminfo.i;
+            break;
+        }
+        case TK_STRING: {
+            codestring(v, ls->t.seminfo.ts);
+            break;
+        }
+        case TK_NIL: {
+            init_exp(v, VNIL, 0);
+            break;
+        }
+        case TK_TRUE: {
+            init_exp(v, VTRUE, 0);
+            break;
+        }
+        case TK_FALSE: {
+            init_exp(v, VFALSE, 0);
+            break;
+        }
+        case TK_DOTS: {  /* vararg */
+            FuncState *fs = ls->fs;
+            check_condition(ls, fs->f->is_vararg,
+                            "cannot use '...' outside a vararg function");
+            init_exp(v, VVARARG, luaK_codeABC(fs, OP_VARARG, 0, 0, 1));
+            break;
+        }
+        case '{': {  /* constructor */
+            constructor(ls, v);
+            return;
+        }
+        case TK_FUNCTION: {
+            luaX_next(ls);
+            body(ls, v, 0, ls->linenumber);
+            return;
+        }
+        case TK_LAMBDA: {
+            luaX_next(ls);
+            lambda_body(ls, v, ls->linenumber);
+            return;
+        }
+        default: {
+            suffixedexp(ls, v);
+            return;
+        }
+    }
+    luaX_next(ls);
+}
+
+
+static UnOpr getunopr(int op) {
+    switch (op) {
+        case TK_NOT:
+            return OPR_NOT;
+        case '-':
+            return OPR_MINUS;
+        case '~':
+            return OPR_BNOT;
+        case '#':
+            return OPR_LEN;
+        default:
+            return OPR_NOUNOPR;
+    }
+}
+
+
+static BinOpr getbinopr(int op) {
+    switch (op) {
+        case '+':
+            return OPR_ADD;
+        case '-':
+            return OPR_SUB;
+        case '*':
+            return OPR_MUL;
+        case '%':
+            return OPR_MOD;
+        case '^':
+            return OPR_POW;
+        case '/':
+            return OPR_DIV;
+        case TK_IDIV:
+            return OPR_IDIV;
+        case '&':
+            return OPR_BAND;
+        case '|':
+            return OPR_BOR;
+        case '~':
+            return OPR_BXOR;
+        case TK_SHL:
+            return OPR_SHL;
+        case TK_SHR:
+            return OPR_SHR;
+        case TK_CONCAT:
+            return OPR_CONCAT;
+        case TK_NE:
+            return OPR_NE;
+        case TK_EQ:
+            return OPR_EQ;
+        case '<':
+            return OPR_LT;
+        case TK_LE:
+            return OPR_LE;
+        case '>':
+            return OPR_GT;
+        case TK_GE:
+            return OPR_GE;
+        case TK_AND:
+            return OPR_AND;
+        case TK_OR:
+            return OPR_OR;
+        case TK_NULLCOAL:
+            return OPR_NULLCOAL;
+        case TK_PIPE:
+            return OPR_PIPE;
+        default:
+            return OPR_NOBINOPR;
+    }
+}
+
+
+/*
+** Priority table for binary operators.
+*/
+static const struct {
+    lu_byte left;  /* left priority for each binary operator */
+    lu_byte right; /* right priority */
+} priority[] = {  /* ORDER OPR */
+        {10, 10},
+        {10, 10},           /* '+' '-' */
+        {11, 11},
+        {11, 11},           /* '*' '%' */
+        {14, 13},                  /* '^' (right associative) */
+        {11, 11},
+        {11, 11},           /* '/' '//' */
+        {6,  6},
+        {4,  4},
+        {5,  5},   /* '&' '|' '~' */
+        {7,  7},
+        {7,  7},           /* '<<' '>>' */
+        {9,  8},                   /* '..' (right associative) */
+        {3,  3},
+        {3,  3},
+        {3,  3},   /* ==, <, <= */
+        {3,  3},
+        {3,  3},
+        {3,  3},   /* ~=, >, >= */
+        {2,  2},
+        {1,  1},            /* and, or */
+        {2,  2},            /* ?? */
+        {2,  2},  // OPR_PIPE
+};
+
+#define UNARY_PRIORITY    12  /* priority for unary operators */
+
+/*
+** subexpr -> (simpleexp | unop subexpr) { binop subexpr }
+** where 'binop' is any binary operator with a priority higher than 'limit'
+*/
+static BinOpr subexpr(LexState *ls, expdesc *v, int limit) {
+    BinOpr op;
+    UnOpr uop;
+    enterlevel(ls);
+    uop = getunopr(ls->t.token);
+    if (uop != OPR_NOUNOPR) {
+        int line = ls->linenumber;
+        luaX_next(ls);
+        subexpr(ls, v, UNARY_PRIORITY);
+        luaK_prefix(ls->fs, uop, v, line);
+    } else simpleexp(ls, v);
+
+    /* 处理二元运算符 */
+    op = getbinopr(ls->t.token);
+    while (op != OPR_NOBINOPR && priority[op].left > limit) {
+        expdesc v2;
+        BinOpr nextop;
+        int line = ls->linenumber;
+        luaX_next(ls);
+        luaK_infix(ls->fs, op, v);
+        /* 读取优先级更高的子表达式 */
+        nextop = subexpr(ls, &v2, priority[op].right);
+        luaK_posfix(ls->fs, op, v, &v2, line);
+        op = nextop;
+    }
+
+    if (ls->t.token == TK_QUESTION && limit < 1) {
+        FuncState *fs = ls->fs;
+        int line = ls->linenumber;
+
+        luaK_dischargevars(fs, v);
+        luaK_goiftrue(fs, v);
+        int jf = v->f;
+
+        luaX_next(ls);
+        ls->ternary_nest++;
+
+        expdesc then_exp;
+        subexpr(ls, &then_exp, 0);
+        luaK_exp2nextreg(fs, &then_exp);
+        int reg = then_exp.u.info;   // 获取 then 结果的寄存器号
+
+        int exit_jump = luaK_jump(fs);
+        luaK_patchtohere(fs, jf);
+
+        checknext(ls, ':');
+        ls->ternary_nest--;
+
+        expdesc else_exp;
+        subexpr(ls, &else_exp, 0);
+        luaK_exp2nextreg(fs, &else_exp);
+        int else_reg = else_exp.u.info;   // 获取 else 结果的寄存器号
+
+        if (else_reg != reg) {
+            luaK_codeABC(fs, OP_MOVE, reg, else_reg, 0);
+        }
+
+        luaK_patchtohere(fs, exit_jump);
+
+        v->k = VNONRELOC;
+        v->u.info = reg;
+        v->t = v->f = NO_JUMP;
+
+        fs->freereg = reg + 1;
+    }
+
+    leavelevel(ls);
+    return op;
+}
+
+
+static void expr(LexState *ls, expdesc *v) {
+    subexpr(ls, v, 0);
+}
+
+/* }==================================================================== */
+
+
+
+/*
+** {======================================================================
+** Rules for Statements
+** =======================================================================
+*/
+
+
+static void block(LexState *ls) {
+    /* block -> statlist */
+    FuncState *fs = ls->fs;
+    BlockCnt bl;
+    enterblock(fs, &bl, 0);
+    statlist(ls);
+    leaveblock(fs);
+}
+
+
+/*
+** structure to chain all variables in the left-hand side of an
+** assignment
+*/
+struct LHS_assign {
+    struct LHS_assign *prev;
+    expdesc v;  /* variable (global, local, upvalue, or indexed) */
+};
+
+
+/*
+** check whether, in an assignment to an upvalue/local variable, the
+** upvalue/local variable is begin used in a previous assignment to a
+** table. If so, save original upvalue/local value in a safe place and
+** use this safe copy in the previous assignment.
+*/
+static void check_conflict(LexState *ls, struct LHS_assign *lh, expdesc *v) {
+    FuncState *fs = ls->fs;
+    lu_byte extra = fs->freereg;  /* eventual position to save local variable */
+    int conflict = 0;
+    for (; lh; lh = lh->prev) {  /* check all previous assignments */
+        if (vkisindexed(lh->v.k)) {  /* assignment to table field? */
+            if (lh->v.k == VINDEXUP) {  /* is table an upvalue? */
+                if (v->k == VUPVAL && lh->v.u.ind.t == v->u.info) {
+                    conflict = 1;  /* table is the upvalue being assigned now */
+                    lh->v.k = VINDEXSTR;
+                    lh->v.u.ind.t = extra;  /* assignment will use safe copy */
+                }
+            } else {  /* table is a register */
+                if (v->k == VLOCAL && lh->v.u.ind.t == v->u.var.ridx) {
+                    conflict = 1;  /* table is the local being assigned now */
+                    lh->v.u.ind.t = extra;  /* assignment will use safe copy */
+                }
+                /* is index the local being assigned? */
+                if (lh->v.k == VINDEXED && v->k == VLOCAL &&
+                    lh->v.u.ind.idx == v->u.var.ridx) {
+                    conflict = 1;
+                    lh->v.u.ind.idx = extra;  /* previous assignment will use safe copy */
+                }
+            }
+        }
+    }
+    if (conflict) {
+        /* copy upvalue/local value to a temporary (in position 'extra') */
+        if (v->k == VLOCAL)
+            luaK_codeABC(fs, OP_MOVE, extra, v->u.var.ridx, 0);
+        else
+            luaK_codeABC(fs, OP_GETUPVAL, extra, v->u.info, 0);
+        luaK_reserveregs(fs, 1);
+    }
+}
+
+
+/* Create code to store the "top" register in 'var' */
+static void storevartop(FuncState *fs, expdesc *var) {
+    expdesc e;
+    init_exp(&e, VNONRELOC, fs->freereg - 1);
+    luaK_storevar(fs, var, &e);  /* will also free the top register */
+}
+
+/*
+** Convert compound assignment token to binary operator
+*/
+static BinOpr compoundassign_to_binopr(int token) {
+    switch (token) {
+        case TK_ADD_ASSIGN:
+            return OPR_ADD;
+        case TK_SUB_ASSIGN:
+            return OPR_SUB;
+        case TK_MUL_ASSIGN:
+            return OPR_MUL;
+        case TK_DIV_ASSIGN:
+            return OPR_DIV;
+        case TK_MOD_ASSIGN:
+            return OPR_MOD;
+        case TK_POW_ASSIGN:
+            return OPR_POW;
+        case TK_CONCAT_ASSIGN:
+            return OPR_CONCAT;
+        case TK_BAND_ASSIGN:
+            return OPR_BAND;
+        case TK_BOR_ASSIGN:
+            return OPR_BOR;
+        case TK_SHL_ASSIGN:
+            return OPR_SHL;
+        case TK_SHR_ASSIGN:
+            return OPR_SHR;
+        case TK_IDIV_ASSIGN:
+            return OPR_IDIV;
+        default:
+            return OPR_NOBINOPR;
+    }
+}
+
+/*
+** Process compound assignment: var op= exp
+*/
+static void compoundassign(LexState *ls, struct LHS_assign *lh, int token) {
+    FuncState *fs = ls->fs;
+    BinOpr opr = compoundassign_to_binopr(token);
+    int line = ls->linenumber;
+
+    if (opr == OPR_NOBINOPR) {
+        luaX_syntaxerror(ls, "invalid compound assignment operator");
+    }
+    if (lh->prev != NULL) {
+        luaX_syntaxerror(ls, "compound assignment can only be used with single variable");
+    }
+    check_readonly(ls, &lh->v);
+
+    expdesc *var = &lh->v;
+    int kind = var->k;
+
+    if (vkisindexed(kind)) {
+        int t_reg = var->u.ind.t;
+        int idx_val = var->u.ind.idx;
+        int is_upvalue = (kind == VINDEXUP);
+        int base_reg = fs->freereg;
+
+        OpCode get_op, set_op;
+        int get_k = 0, set_k = 0;
+
+        switch (kind) {
+            case VINDEXSTR:
+                get_op = OP_GETFIELD;
+                set_op = OP_SETFIELD;
+                get_k = set_k = -1;
+                break;
+            case VINDEXI:
+                get_op = OP_GETI;
+                set_op = OP_SETI;
+                get_k = set_k = -1;
+                break;
+            case VINDEXUP:
+                get_op = OP_GETTABUP;
+                set_op = OP_SETTABUP;
+                get_k = set_k = 1;
+                break;
+            default:  /* VINDEXED */
+                get_op = OP_GETTABLE;
+                set_op = OP_SETTABLE;
+                get_k = set_k = 0;
+                break;
+        }
+
+        int new_t_reg, new_idx_val;
+        if (is_upvalue) {
+            /* upvalue 不需要复制，直接使用原始值 */
+            new_t_reg = t_reg;
+            new_idx_val = idx_val;
+        } else {
+            /* 复制表到临时寄存器 */
+            new_t_reg = base_reg;
+            luaK_codeABC(fs, OP_MOVE, new_t_reg, t_reg, 0);
+            if (kind == VINDEXED) {
+                /* 索引也是寄存器，需要复制 */
+                new_idx_val = base_reg + 1;
+                luaK_codeABC(fs, OP_MOVE, new_idx_val, idx_val, 0);
+                luaK_reserveregs(fs, 2);
+            } else {
+                /* 索引是常量，无需复制 */
+                new_idx_val = idx_val;
+                luaK_reserveregs(fs, 1);
+            }
+        }
+
+        /* 解析右操作数 */
+        expdesc right;
+        expr(ls, &right);
+
+        /* 读取字段当前值到 val_reg */
+        int val_reg = fs->freereg;
+        luaK_reserveregs(fs, 1);
+        if (get_k >= 0) {
+            luaK_codeABCk(fs, get_op, val_reg, new_t_reg, new_idx_val, get_k);
+        } else {
+            luaK_codeABC(fs, get_op, val_reg, new_t_reg, new_idx_val);
+        }
+        luaK_fixline(fs, line);
+
+        /* 创建临时表达式表示字段当前值 */
+        expdesc temp;
+        init_exp(&temp, VNONRELOC, val_reg);
+
+        /* 执行复合运算 */
+        luaK_infix(fs, opr, &temp);
+        luaK_posfix(fs, opr, &temp, &right, line);
+
+        /* 确保结果在寄存器中 */
+        luaK_exp2anyreg(fs, &temp);
+
+        /* 更新 var 的索引字段，使其指向我们实际使用的表/索引位置 */
+        if (!is_upvalue) {
+            var->u.ind.t = new_t_reg;
+            if (kind == VINDEXED) {
+                var->u.ind.idx = new_idx_val;
+            }
+            /* 对于 VINDEXSTR 和 VINDEXI，idx 是常量，不需要更新 */
+        }
+
+        /* 将结果存储回原变量 */
+        luaK_storevar(fs, var, &temp);
+
+        /* 释放临时寄存器 */
+        fs->freereg = base_reg;
+        return;
+    }
+
+    /* 处理普通变量（局部、upvalue、全局） */
+    expdesc left, right;
+    left = *var;
+    luaK_dischargevars(fs, &left);
+    if (left.k != VNONRELOC) {
+        luaK_exp2anyreg(fs, &left);
+    }
+    expr(ls, &right);
+    luaK_infix(fs, opr, &left);
+    luaK_posfix(fs, opr, &left, &right, line);
+    if (left.k != VNONRELOC && left.k != VVOID) {
+        luaK_exp2anyreg(fs, &left);
+    }
+    luaK_storevar(fs, var, &left);
+}
+
+static void restassign(LexState *ls, struct LHS_assign *lh, int nvars) {
+    expdesc e;
+    check_condition(ls, vkisvar(lh->v.k), "syntax error");
+    check_readonly(ls, &lh->v);
+
+    /* Check for compound assignment operators */
+    if (ls->t.token == TK_ADD_ASSIGN || ls->t.token == TK_SUB_ASSIGN ||
+        ls->t.token == TK_MUL_ASSIGN || ls->t.token == TK_DIV_ASSIGN ||
+        ls->t.token == TK_MOD_ASSIGN || ls->t.token == TK_POW_ASSIGN ||
+        ls->t.token == TK_CONCAT_ASSIGN || ls->t.token == TK_BAND_ASSIGN ||
+        ls->t.token == TK_BOR_ASSIGN ||
+        ls->t.token == TK_SHL_ASSIGN || ls->t.token == TK_SHR_ASSIGN ||
+        ls->t.token == TK_IDIV_ASSIGN) {
+
+        int token = ls->t.token;
+        luaX_next(ls);  /* skip compound assignment operator */
+
+        if (nvars > 1) {
+            luaX_syntaxerror(ls, "compound assignment can only be used with single variable");
+        }
+
+        compoundassign(ls, lh, token);
+        return;
+    }
+
+    if (testnext(ls, ',')) {  /* restassign -> ',' suffixedexp restassign */
+        struct LHS_assign nv;
+        nv.prev = lh;
+        suffixedexp(ls, &nv.v);
+        if (!vkisindexed(nv.v.k))
+            check_conflict(ls, lh, &nv.v);
+        enterlevel(ls);  /* control recursion depth */
+        restassign(ls, &nv, nvars + 1);
+        leavelevel(ls);
+    } else {  /* restassign -> '=' explist */
+        int nexps;
+        checknext(ls, '=');
+        nexps = explist(ls, &e);
+        if (nexps != nvars)
+            adjust_assign(ls, nvars, nexps, &e);
+        else {
+            luaK_setoneret(ls->fs, &e);  /* close last expression */
+            luaK_storevar(ls->fs, &lh->v, &e);
+            return;  /* avoid default */
+        }
+    }
+    init_exp(&e, VNONRELOC, ls->fs->freereg - 1);  /* default assignment */
+    luaK_storevar(ls->fs, &lh->v, &e);
+}
+
+
+static int cond(LexState *ls) {
+    /* cond -> exp */
+    expdesc v;
+    expr(ls, &v);  /* read condition */
+    if (v.k == VNIL) v.k = VFALSE;  /* 'falses' are all equal here */
+    luaK_goiftrue(ls->fs, &v);
+    return v.f;
+}
+
+
+static void gotostat(LexState *ls) {
+    FuncState *fs = ls->fs;
+    int line = ls->linenumber;
+    TString *name;
+
+    /* 允许保留字作为 goto 的标签名 */
+    if (ls->t.token == TK_NAME) {
+        name = str_checkname(ls);
+    } else if (ls->t.token >= FIRST_RESERVED && ls->t.token < TK_EOS) {
+        /* 从 token 数组获取保留字的字符串 */
+        const char *tokenstr = luaX_tokens[ls->t.token - FIRST_RESERVED];
+        name = luaX_newstring(ls, tokenstr, strlen(tokenstr));
+        luaX_next(ls);  /* 消耗这个 token */
+    } else {
+        error_expected(ls, TK_NAME);
+    }
+
+    Labeldesc *lb = findlabel(ls, name);
+    if (lb == NULL)  /* 没有找到标签？ */
+        /* 前向跳转；当标签声明时解析 */
+        newgotoentry(ls, name, line, luaK_jump(fs));
+    else {  /* 找到标签 */
+        /* 后向跳转；立即解析 */
+        int lblevel = reglevel(fs, lb->nactvar);  /* 标签所在的层级 */
+        if (luaY_nvarstack(fs) > lblevel)  /* 离开变量作用域？ */
+            luaK_codeABC(fs, OP_CLOSE, lblevel, 0, 0);
+        /* 创建跳转并链接到标签 */
+        luaK_patchlist(fs, luaK_jump(fs), lb->pc);
+    }
+}
+
+
+/*
+** Break statement. Semantically equivalent to "goto break".
+*/
+static void breakstat(LexState *ls) {
+    int line = ls->linenumber;
+    int temp = ls->t.token;
+    luaX_next(ls);  /* skip break */
+    if (temp == TK_BREAK) {
+        newgotoentry(ls, luaS_newliteral(ls->L, "break"), line, luaK_jump(ls->fs));
+    } else if (temp == TK_CONTINUE) {
+        newgotoentry(ls, luaS_newliteral(ls->L, "continue"), line, luaK_jump(ls->fs));
+    }
+}
+
+/*
+** Check whether there is already a label with the given 'name'.
+*/
+static void checkrepeated(LexState *ls, TString *name) {
+    Labeldesc *lb = findlabel(ls, name);
+    if (l_unlikely(lb != NULL)) {  /* already defined? */
+        const char *msg = "label '%s' already defined on line %d";
+        msg = luaO_pushfstring(ls->L, msg, getstr(name), lb->line);
+        luaK_semerror(ls, msg);  /* error */
+    }
+}
+
+
+static void labelstat(LexState *ls, TString *name, int line) {
+    /* label -> '::' NAME '::' */
+    checknext(ls, TK_DBCOLON);  /* skip double colon */
+    while (ls->t.token == ';' || ls->t.token == TK_DBCOLON)
+        statement(ls);  /* skip other no-op statements */
+    checkrepeated(ls, name);  /* check for repeated labels */
+    createlabel(ls, name, line, block_follow(ls, 0));
+}
+
+
+static void whilestat(LexState *ls, int line) {
+    /* whilestat -> WHILE cond DO block END */
+    FuncState *fs = ls->fs;
+    int whileinit;
+    int condexit;
+    BlockCnt bl;
+    luaX_next(ls);  /* skip WHILE */
+    whileinit = luaK_getlabel(fs);
+    condexit = cond(ls);
+    enterblock(fs, &bl, 1);
+    if (ls->t.token == TK_DO) luaX_next(ls);
+    block(ls);
+    createlabel(ls, luaS_newliteral(ls->L, "continue"), 0, 0);
+    luaK_jumpto(fs, whileinit);
+    check_match(ls, TK_END, TK_WHILE, line);
+    leaveblock(fs);
+    luaK_patchtohere(fs, condexit);  /* false conditions finish the loop */
+}
+
+
+static void repeatstat(LexState *ls, int line) {
+    /* repeatstat -> REPEAT block UNTIL cond */
+    int condexit;
+    FuncState *fs = ls->fs;
+    int repeat_init = luaK_getlabel(fs);
+    BlockCnt bl1, bl2;
+    enterblock(fs, &bl1, 1);  /* loop block */
+    enterblock(fs, &bl2, 0);  /* scope block */
+    luaX_next(ls);  /* skip REPEAT */
+    statlist(ls);
+    createlabel(ls, luaS_newliteral(ls->L, "continue"), 0, 0);
+    check_match(ls, TK_UNTIL, TK_REPEAT, line);
+    condexit = cond(ls);  /* read condition (inside scope block) */
+    if (bl2.upval) {  /* upvalues? */
+        int exit = luaK_jump(fs);  /* normal exit must jump over fix */
+        luaK_patchtohere(fs, condexit);  /* repetition must close upvalues */
+        luaK_codeABC(fs, OP_CLOSE, reglevel(fs, bl2.nactvar), 0, 0);
+        condexit = luaK_jump(fs);  /* repeat after closing upvalues */
+        luaK_patchtohere(fs, exit);  /* normal exit comes to here */
+    }
+    luaK_patchlist(fs, condexit, repeat_init);  /* close the loop */
+    leaveblock(fs);  /* finish scope */
+    leaveblock(fs);  /* finish loop */
+}
+
+
+/*
+** Read an expression and generate code to put its results in next
+** stack slot.
+**
+*/
+static void exp1(LexState *ls) {
+    expdesc e;
+    expr(ls, &e);
+    luaK_exp2nextreg(ls->fs, &e);
+    lua_assert(e.k == VNONRELOC);
+}
+
+
+/*
+** Fix for instruction at position 'pc' to jump to 'dest'.
+** (Jump addresses are relative in Lua). 'back' true means
+** a back jump.
+*/
+static void fixforjump(FuncState *fs, int pc, int dest, int back) {
+    Instruction *jmp = &fs->f->code[pc];
+    int offset = dest - (pc + 1);
+    if (back)
+        offset = -offset;
+    if (l_unlikely(offset > MAXARG_Bx))
+        luaX_syntaxerror(fs->ls, "control structure too long");
+    SETARG_Bx(*jmp, offset);
+}
+
+
+/*
+** Generate code for a 'for' loop.
+*/
+static void forbody(LexState *ls, int base, int line, int nvars, int isgen) {
+    /* forbody -> DO block */
+    static const OpCode forprep[2] = {OP_FORPREP, OP_TFORPREP};
+    static const OpCode forloop[2] = {OP_FORLOOP, OP_TFORLOOP};
+    BlockCnt bl;
+    FuncState *fs = ls->fs;
+    int prep, endfor;
+    if (ls->t.token == TK_DO) luaX_next(ls);
+    prep = luaK_codeABx(fs, forprep[isgen], base, 0);
+    enterblock(fs, &bl, 0);  /* scope for declared variables */
+    adjustlocalvars(ls, nvars);
+    luaK_reserveregs(fs, nvars);
+    block(ls);
+    createlabel(ls, luaS_newliteral(ls->L, "continue"), 0, 0);
+    leaveblock(fs);  /* end of scope for declared variables */
+    fixforjump(fs, prep, luaK_getlabel(fs), 0);
+    if (isgen) {  /* generic for? */
+        luaK_codeABC(fs, OP_TFORCALL, base, 0, nvars);
+        luaK_fixline(fs, line);
+    }
+    endfor = luaK_codeABx(fs, forloop[isgen], base, 0);
+    fixforjump(fs, endfor, prep + 1, 1);
+    luaK_fixline(fs, line);
+}
+
+
+static void fornum(LexState *ls, TString *varname, int line) {
+    /* fornum -> NAME = exp,exp[,exp] forbody */
+    FuncState *fs = ls->fs;
+    int base = fs->freereg;
+    new_localvarliteral(ls, "(for state)");
+    new_localvarliteral(ls, "(for state)");
+    new_localvarliteral(ls, "(for state)");
+    new_varkind(ls, varname, RDKCONST);  /* 控制变量设为只读常量 */
+    checknext(ls, '=');
+    exp1(ls);  /* initial value */
+    checknext(ls, ',');
+    exp1(ls);  /* limit */
+    if (testnext(ls, ','))
+        exp1(ls);  /* optional step */
+    else {  /* default step = 1 */
+        luaK_int(fs, fs->freereg, 1);
+        luaK_reserveregs(fs, 1);
+    }
+    adjustlocalvars(ls, 3);  /* control variables */
+    forbody(ls, base, line, 1, 0);
+}
+
+
+static void forlist(LexState *ls, TString *indexname) {
+    /* forlist -> NAME {,NAME} IN explist forbody */
+    FuncState *fs = ls->fs;
+    expdesc e;
+    int nvars = 5;  /* gen, state, control, toclose, 'indexname' */
+    int line;
+    int base = fs->freereg;
+    /* create control variables */
+    new_localvarliteral(ls, "(for state)");
+    new_localvarliteral(ls, "(for state)");
+    new_localvarliteral(ls, "(for state)");
+    new_localvarliteral(ls, "(for state)");
+    /* create declared variables */
+    new_varkind(ls, indexname, RDKCONST);  /* 控制变量设为只读常量 */
+    while (testnext(ls, ',')) {
+        new_localvar(ls, str_checkname(ls));
+        nvars++;
+    }
+    if (ls->t.token == TK_IN) luaX_next(ls);
+    line = ls->linenumber;
+    adjust_assign(ls, 4, explist(ls, &e), &e);
+    adjustlocalvars(ls, 4);  /* control variables */
+    marktobeclosed(fs);  /* last control var. must be closed */
+    luaK_checkstack(fs, 3);  /* extra space to call generator */
+    forbody(ls, base, line, nvars - 4, 1);
+}
+
+
+static void forstat(LexState *ls, int line) {
+    /* forstat -> FOR (fornum | forlist) END */
+    FuncState *fs = ls->fs;
+    TString *varname;
+    BlockCnt bl;
+    enterblock(fs, &bl, 1);  /* scope for loop and control variables */
+    luaX_next(ls);  /* skip 'for' */
+    varname = str_checkname(ls);  /* first variable name */
+    switch (ls->t.token) {
+        case '=':
+            fornum(ls, varname, line);
+            break;
+        case ',':
+        case TK_IN:
+            forlist(ls, varname);
+            break;
+        default:
+            luaX_syntaxerror(ls, "'=' or 'in' expected");
+    }
+    check_match(ls, TK_END, TK_FOR, line);
+    leaveblock(fs);  /* loop scope ('break' jumps to this point) */
+}
+
+
+static void test_then_block(LexState *ls, int *escapelist) {
+    /* test_then_block -> [IF | ELSEIF] cond THEN block */
+    BlockCnt bl;
+    FuncState *fs = ls->fs;
+    expdesc v;
+    int jf;  /* instruction to skip 'then' code (if condition is false) */
+    int line = ls->linenumber;  /* 保存当前行号 */
+
+    luaX_next(ls);  /* skip IF or ELSEIF */
+    expr(ls, &v);  /* 读取条件 */
+
+    if (ls->t.token == TK_THEN) {
+        luaX_next(ls);  /* skip THEN */
+    } else {
+        luaX_syntaxerror(ls, "'then' expected");
+    }
+
+    if (ls->t.token == TK_BREAK || ls->t.token == TK_CONTINUE) {
+        line = ls->linenumber;
+        luaK_goiffalse(ls->fs, &v);  /* will jump if condition is true */
+        if (ls->t.token == TK_BREAK) {
+            luaX_next(ls);  /* skip 'break' */
+            enterblock(fs, &bl, 0);  /* must enter block before 'goto' */
+            newgotoentry(ls, luaS_newliteral(ls->L, "break"), line, v.t);
+        } else {
+            enterblock(fs, &bl, 0);  /* must enter block before 'goto' */
+            newgotoentry(ls, luaS_newliteral(ls->L, "continue"), line, v.t);
+        }
+        while (testnext(ls, ';')) {}  /* skip semicolons */
+        if (block_follow(ls, 0)) {  /* jump is the entire block? */
+            leaveblock(fs);
+            return;  /* and that is it */
+        } else  /* must skip over 'then' part if condition is false */
+            jf = luaK_jump(fs);
+    } else {  /* regular case (not a break) */
+        luaK_goiftrue(ls->fs, &v);  /* skip over block if condition is false */
+        enterblock(fs, &bl, 0);
+        jf = v.f;
+    }
+
+    statlist(ls);  /* 'then' part */
+    leaveblock(fs);
+
+    if (ls->t.token == TK_ELSE ||
+        ls->t.token == TK_ELSEIF)  /* followed by 'else'/'elseif'? */
+        luaK_concat(fs, escapelist, luaK_jump(fs));  /* must jump over it */
+    luaK_patchtohere(fs, jf);
+}
+
+
+static void ifstat(LexState *ls, int line) {
+    /* ifstat -> IF cond THEN block {ELSEIF cond THEN block} [ELSE block] END */
+    FuncState *fs = ls->fs;
+    int escapelist = NO_JUMP;  /* exit list for finished parts */
+    test_then_block(ls, &escapelist);  /* IF cond THEN block */
+    while (ls->t.token == TK_ELSEIF)
+        test_then_block(ls, &escapelist);  /* ELSEIF cond THEN block */
+    if (testnext(ls, TK_ELSE))
+        block(ls);  /* 'else' part */
+    luaK_patchtohere(fs, escapelist);  /* patch escape list to 'if' end */
+    check_match(ls, TK_END, TK_IF, line);
+}
+
+static void single_test_then_block(LexState *ls, int *escapelist) {
+    /* test_then_block -> [IF | ELSEIF] cond THEN block */
+    BlockCnt bl;
+    int line;
+    FuncState *fs = ls->fs;
+    expdesc v;
+    int jf;  /* instruction to skip 'then' code (if condition is false) */
+    luaX_next(ls);  /* skip IF or ELSEIF */
+    expr(ls, &v);  /* read condition */
+    line = ls->linenumber;
+
+    /* ---
+检查并消耗 THEN 关键字 --- */
+    if (ls->t.token != TK_THEN)
+        error_expected(ls, TK_THEN);
+    luaX_next(ls);  /* skip THEN */
+    /* ------------------------------------ */
+
+    if (ls->t.token == TK_GOTO || ls->t.token == TK_BREAK || ls->t.token == TK_CONTINUE) {
+        luaK_goiffalse(ls->fs, &v);  /* will jump to label if condition is true */
+        enterblock(fs, &bl, 0);  /* must enter block before 'goto' */
+        gotostat(ls);  /* handle goto/break */
+        leaveblock(fs);
+        return;
+    } else {  /* regular case (not a jump) */
+        luaK_goiftrue(ls->fs, &v);  /* skip over block if condition is false */
+        enterblock(fs, &bl, 0);
+        jf = v.f;
+    }
+    statement(ls);
+    leaveblock(fs);
+    if (ls->t.token == TK_ELSE || ls->t.token == TK_CASE ||
+        ls->t.token == TK_WHEN)  /* followed by 'else'/'elseif'? */
+        luaK_concat(fs, escapelist, luaK_jump(fs));  /* must jump over it */
+    luaK_patchtohere(fs, jf);
+}
+
+static void single_block(LexState *ls) {
+    /* block -> statlist */
+    FuncState *fs = ls->fs;
+    BlockCnt bl;
+    enterblock(fs, &bl, 0);
+    statement(ls);
+    leaveblock(fs);
+}
+
+
+static void single_ifstat(LexState *ls, int line) {
+    /* ifstat -> IF cond THEN block {ELSEIF cond THEN block} [ELSE block] END */
+    FuncState *fs = ls->fs;
+    int escapelist = NO_JUMP;  /* exit list for finished parts */
+    single_test_then_block(ls, &escapelist);  /* IF cond THEN block */
+    if (testnext(ls, '`'))
+        single_block(ls);  /* 'else' part */
+    luaK_patchtohere(fs, escapelist);  /* patch escape list to 'if' end */
+}
+
+
+static void whenstat(LexState *ls, int line) {
+    /* whenstat -> WHEN cond THEN block {CASE cond THEN block} [ELSE block] END */
+    FuncState *fs = ls->fs;
+    int escapelist = NO_JUMP;  /* exit list for finished parts */
+    single_test_then_block(ls, &escapelist);  /* first WHEN branch */
+    while (ls->t.token == TK_CASE)
+        single_test_then_block(ls, &escapelist);  /* subsequent CASE branches */
+    if (testnext(ls, TK_ELSE))
+        single_block(ls);  /* ELSE part */
+    check_match(ls, TK_END, TK_WHEN, line);  /* <--
+检查并消耗 END */
+    luaK_patchtohere(fs, escapelist);  /* patch all escapes to here */
+}
+
+
+//================================================ SWITCH ========================================================
+static expdesc clone(expdesc e2) {
+    expdesc e1;
+    e1.f = e2.f;
+    e1.k = e2.k;
+    e1.t = e2.t;
+    e1.u.ind.t = e2.u.ind.t;
+    e1.u.ind.idx = e2.u.ind.idx;
+    e1.u.var.vidx = e2.u.var.vidx;
+    e1.u.var.ridx = e2.u.var.ridx;
+    e1.u.info = e2.u.info;
+    e1.u.nval = e2.u.nval;
+    e1.u.ival = e2.u.ival;
+    e1.u.strval = e2.u.strval;
+    return e1;
+}
+
+static void switch_read_var(LexState *ls, expdesc *v) {
+    enterlevel(ls);
+    subexpr(ls, v, 0);
+    //simpleexp(ls, v);
+    leavelevel(ls);
+}
+
+static void test_case_block(LexState *ls, int *escapelist, expdesc *control) {
+    /* test_case_block -> [CASE] var DO block */
+    BlockCnt bl;
+    FuncState *fs = ls->fs;
+    int jf;  /* instruction to skip 'case' code (if condition is false) */
+    luaX_next(ls);  /* skip CASE */
+    expdesc v;
+    expdesc gv = clone(*control);
+    enterlevel(ls);
+    expr(ls, &v);
+    luaK_posfix(ls->fs, OPR_EQ, control, &v, ls->linenumber);
+
+    while (testnext(ls, ',') || testnext(ls, TK_CASE)) {
+        expdesc c = clone(gv);
+        expdesc v2;
+        luaK_infix(ls->fs, OPR_EQ, &c);
+        expr(ls, &v2);  /* read condition */
+        luaK_posfix(ls->fs, OPR_EQ, &c, &v2, ls->linenumber);
+        luaK_infix(ls->fs, OPR_OR, control);
+        luaK_posfix(ls->fs, OPR_OR, control, &c, ls->linenumber);
+    }
+
+    leavelevel(ls);
+
+    if (!testnext(ls, TK_DO)) {
+        if (!testnext(ls, TK_THEN)) {
+            if (!testnext(ls, ':')) {
+                testnext(ls, '{');
+            }
+        }
+    }
+
+    if (ls->t.token == TK_BREAK || ls->t.token == TK_CONTINUE) {  /* 'if x then break' ? */
+        int line = ls->linenumber;
+        luaK_goiffalse(ls->fs, &v);  /* will jump if condition is true */
+        if (ls->t.token == TK_BREAK) {
+            luaX_next(ls);  /* skip 'break' */
+            enterblock(fs, &bl, 0);  /* must enter block before 'goto' */
+            newgotoentry(ls, luaS_newliteral(ls->L, "break"), line, v.t);
+        } else {
+            enterblock(fs, &bl, 0);  /* must enter block before 'goto' */
+            newgotoentry(ls, luaS_newliteral(ls->L, "continue"), line, v.t);
+        }
+        while (testnext(ls, ';')) {}  /* skip semicolons */
+        if (block_follow(ls, 0)) {  /* jump is the entire block? */
+            leaveblock(fs);
+            return;  /* and that is it */
+        } else  /* must skip over 'then' part if condition is false */
+            jf = luaK_jump(fs);
+    } else {
+        luaK_goiftrue(ls->fs, control);  /* skip over block if condition is false */
+        enterblock(fs, &bl, 0);
+        jf = control->f;
+    }
+
+    statlist(ls);  /* `CASE' part */
+    leaveblock(fs);
+
+    if (ls->t.token == TK_CASE ||
+        ls->t.token == TK_DEFAULT)
+        luaK_concat(fs, escapelist, luaK_jump(fs));
+    //check_match(ls, TK_END, TK_CASE, ls->linenumber);
+    luaK_patchtohere(fs, jf);
+}
+
+static void switchstat(LexState *ls, int line) {
+    /* switchstat -> SWITCH var {CASE var DO block} [DEFAULT block] END */
+    expdesc v, buf;
+    luaX_next(ls);
+    switch_read_var(ls, &v);
+    if (!testnext(ls, TK_DO)) {
+        if (!testnext(ls, TK_THEN)) {
+            if (!testnext(ls, ':')) {
+                testnext(ls, '{');
+            }
+        }
+    }
+
+    FuncState *fs = ls->fs;
+    int escapelist = NO_JUMP;
+    while (ls->t.token == TK_CASE) {
+        buf = v;
+        test_case_block(ls, &escapelist, &buf);  /* CASE var DO block */
+    }
+    if (testnext(ls, TK_DEFAULT))
+        block(ls);      /* `default' part */
+    check_match(ls, TK_END, TK_SWITCH, line);
+    luaK_patchtohere(fs, escapelist);
+}
+
+//==============================================================================================================
+
+
+static void localfunc(LexState *ls) {
+    expdesc b;
+    FuncState *fs = ls->fs;
+    int fvar = fs->nactvar;  /* function's variable index */
+    new_localvar(ls, str_checkname(ls));  /* new local variable */
+    adjustlocalvars(ls, 1);  /* enter its scope */
+    body(ls, &b, 0, ls->linenumber);  /* function created in next register */
+    /* debug information will only see the variable after this point! */
+    localdebuginfo(fs, fvar)->startpc = fs->pc;
+}
+
+
+static lu_byte getvarattribute(LexState *ls, lu_byte df) {
+    /* attrib -> ['<' NAME '>'] */
+    if (testnext(ls, '<')) {
+        TString *ts = str_checkname(ls);
+        const char *attr = getstr(ts);
+        checknext(ls, '>');
+        if (strcmp(attr, "const") == 0)
+            return RDKCONST;  /* read-only variable */
+        else if (strcmp(attr, "close") == 0)
+            return RDKTOCLOSE;  /* to-be-closed variable */
+        else
+            luaK_semerror(ls, "unknown attribute '%s'", attr);
+    }
+    return df;  /* return default value */
+}
+
+
+static void checktoclose(FuncState *fs, int level) {
+    if (level != -1) {  /* is there a to-be-closed variable? */
+        marktobeclosed(fs);
+        luaK_codeABC(fs, OP_TBC, reglevel(fs, level), 0, 0);
+    }
+}
+
+
+static void localstat(LexState *ls) {
+    /* stat -> LOCAL NAME ATTRIB { ',' NAME ATTRIB } ['=' explist] */
+    /* stat -> CONST NAME ATTRIB { ',' NAME ATTRIB } ['=' explist] */
+    FuncState *fs = ls->fs;
+    int toclose = -1;  /* index of to-be-closed variable (if any) */
+    Vardesc *var;  /* last variable */
+    int vidx, kind;
+    int nvars = 0;
+    int nexps;
+    expdesc e;
+    /* check if this is a const declaration */
+    int isconst = (ls->lasttoken == TK_CONST);
+
+    do {
+        TString *varname = str_checkname(ls);
+        /* 检查变量是否已经存在 */
+        if (isconst) {
+            /* 对于const声明，检查变量是否已经存在于当前作用域 */
+            int i;
+            for (i = cast_int(fs->nactvar) - 1; i >= 0; i--) {
+                Vardesc *vd = getlocalvardesc(fs, i);
+                if (eqstr(varname, vd->vd.name)) {  /* 找到同名变量 */
+                    /* 检查是否是const变量 */
+                    if (vd->vd.kind == RDKCONST || vd->vd.kind == RDKCTC) {
+                        luaK_semerror(ls, "const variable '%s' already defined", getstr(varname));
+                    }
+                    /* 非const变量允许被const重新声明，跳出循环 */
+                    break;
+                }
+            }
+        }
+        vidx = new_localvar(ls, varname);
+        /* if it's a const declaration, default to RDKCONST */
+        kind = getvarattribute(ls, isconst ? RDKCONST : VDKREG);
+        getlocalvardesc(fs, vidx)->vd.kind = kind;
+        if (kind == RDKTOCLOSE) {  /* to-be-closed? */
+            if (toclose != -1)  /* one already present? */
+                luaK_semerror(ls, "multiple to-be-closed variables in local list");
+            toclose = fs->nactvar + nvars;
+        }
+        nvars++;
+    } while (testnext(ls, ','));
+    if (testnext(ls, '='))
+        nexps = explist(ls, &e);
+    else {
+        e.k = VVOID;
+        nexps = 0;
+        /* const variables must be initialized */
+        if (isconst)
+            luaK_semerror(ls, "const variable must be initialized");
+    }
+    var = getlocalvardesc(fs, vidx);  /* get last variable */
+    if (nvars == nexps &&  /* no adjustments? */
+        var->vd.kind == RDKCONST &&  /* last variable is const? */
+        luaK_exp2const(fs, &e, &var->k)) {  /* compile-time constant? */
+        var->vd.kind = RDKCTC;  /* variable is a compile-time constant */
+        adjustlocalvars(ls, nvars - 1);  /* exclude last variable */
+        fs->nactvar++;  /* but count it */
+    } else {
+        adjust_assign(ls, nvars, nexps, &e);
+        adjustlocalvars(ls, nvars);
+    }
+    checktoclose(fs, toclose);
+}
+
+
+static lu_byte getglobalattribute(LexState *ls, lu_byte df) {
+    lu_byte kind = getvarattribute(ls, df);
+    switch (kind) {
+        case RDKTOCLOSE:
+            luaK_semerror(ls, "global variables cannot be to-be-closed");
+            return kind;  /* to avoid warnings */
+        case RDKCONST:
+            return RDKCONST;  /* adjust kind for global variable */
+        default:
+            return kind;
+    }
+}
+
+
+static void checkglobal(LexState *ls, TString *varname, int line) {
+    FuncState *fs = ls->fs;
+    expdesc var;
+    int k;
+    buildglobal(ls, varname, &var);  /* create global variable in 'var' */
+    k = var.u.ind.keystr;  /* index of global name in 'k' */
+    luaK_codecheckglobal(fs, &var, k, line);
+}
+
+
+/*
+** Recursively traverse list of globals to be initalized. When
+** going, generate table description for the global. In the end,
+** after all indices have been generated, read list of initializing
+** expressions. When returning, generate the assignment of the value on
+** the stack to the corresponding table description. 'n' is the variable
+** being handled, range [0, nvars - 1].
+*/
+static void initglobal(LexState *ls, int nvars, int firstidx, int n,
+                       int line) {
+    if (n == nvars) {  /* traversed all variables? */
+        expdesc e;
+        int nexps = explist(ls, &e);  /* read list of expressions */
+        adjust_assign(ls, nvars, nexps, &e);
+    } else {
+        /* for global variables, we don't need to do anything special during initialization */
+        /* just recursively process the next variable */
+        enterlevel(ls);  /* control recursion depth */
+        initglobal(ls, nvars, firstidx, n + 1, line);
+        leavelevel(ls);
+    }
+}
+
+
+static void globalnames(LexState *ls, lu_byte defkind) {
+    FuncState *fs = ls->fs;
+    int nvars = 0;
+    TString *vnames[MAXVARS];  /* array to hold variable names */
+
+    /* Collect variable names */
+    do {
+        TString *vname = str_checkname(ls);
+        vnames[nvars++] = vname;
+    } while (testnext(ls, ','));
+
+    /* Check for initialization */
+    if (testnext(ls, '=')) {
+        expdesc e;
+        int i;
+
+        /* Read initialization expressions */
+        int nexps = explist(ls, &e);
+
+        /* Adjust assignment to handle multiple variables and expressions */
+        adjust_assign(ls, nvars, nexps, &e);
+
+        /* For each variable, generate assignment to global */
+        /* Start from the first expression register and move forward */
+        for (i = nvars - 1; i >= 0; i--) {
+            expdesc var;
+            buildglobal(ls, vnames[i], &var);
+            /* Store the value from the current top of the stack to the global variable */
+            storevartop(fs, &var);
+        }
+    }
+    /* No need to activate global variables like local variables */
+}
+
+
+static void globalstat(LexState *ls) {
+    /* globalstat -> (GLOBAL) attrib '*'
+       globalstat -> (GLOBAL) attrib NAME attrib {',' NAME attrib} */
+    FuncState *fs = ls->fs;
+    /* get prefixed attribute (if any); default is regular global variable */
+    lu_byte defkind = getglobalattribute(ls, GDKREG);
+    if (!testnext(ls, '*'))
+        globalnames(ls, defkind);
+    else {
+        /* use NULL as name to represent '*' entries */
+        new_varkind(ls, NULL, defkind);
+        fs->nactvar++;  /* activate declaration */
+    }
+}
+
+
+static void globalfunc(LexState *ls, int line) {
+    /* globalfunc -> (GLOBAL FUNCTION) NAME body */
+    expdesc var, b;
+    FuncState *fs = ls->fs;
+    TString *fname = str_checkname(ls);
+    buildglobal(ls, fname, &var);
+    body(ls, &b, 0, ls->linenumber);  /* compile and return closure in 'b' */
+    luaK_storevar(fs, &var, &b);
+    luaK_fixline(fs, line);  /* definition "happens" in the first line */
+}
+
+
+static void globalstatfunc(LexState *ls, int line) {
+    /* stat -> GLOBAL globalfunc | GLOBAL globalstat */
+    luaX_next(ls);  /* skip 'global' */
+    if (testnext(ls, TK_FUNCTION))
+        globalfunc(ls, line);
+    else
+        globalstat(ls);
+}
+
+
+static int funcname(LexState *ls, expdesc *v) {
+    /* funcname -> NAME {fieldsel} [':' NAME] */
+    int ismethod = 0;
+    singlevar(ls, v);
+    while (ls->t.token == '.')
+        fieldsel(ls, v);
+    if (ls->t.token == ':') {
+        ismethod = 1;
+        fieldsel(ls, v);
+    }
+    return ismethod;
+}
+
+
+static void funcstat(LexState *ls, int line) {
+    /* funcstat -> FUNCTION funcname body */
+    int ismethod;
+    expdesc v, b;
+    luaX_next(ls);  /* skip FUNCTION */
+    ismethod = funcname(ls, &v);
+    check_readonly(ls, &v);
+    body(ls, &b, ismethod, line);
+
+    luaK_storevar(ls->fs, &v, &b);
+    luaK_fixline(ls->fs, line);  /* definition "happens" in the first line */
+}
+
+
+static void exprstat(LexState *ls) {
+    /* stat -> func | assignment */
+    FuncState *fs = ls->fs;
+    struct LHS_assign v;
+    suffixedexp(ls, &v.v);
+
+    /* 允许复合赋值运算符进入赋值分支 */
+    if (ls->t.token == '=' || ls->t.token == ',' ||
+        ls->t.token == TK_ADD_ASSIGN || ls->t.token == TK_SUB_ASSIGN ||
+        ls->t.token == TK_MUL_ASSIGN || ls->t.token == TK_DIV_ASSIGN ||
+        ls->t.token == TK_MOD_ASSIGN || ls->t.token == TK_POW_ASSIGN ||
+        ls->t.token == TK_CONCAT_ASSIGN || ls->t.token == TK_BAND_ASSIGN ||
+        ls->t.token == TK_BOR_ASSIGN ||
+        ls->t.token == TK_SHL_ASSIGN || ls->t.token == TK_SHR_ASSIGN ||
+        ls->t.token == TK_IDIV_ASSIGN) {
+        /* stat -> assignment or compound assignment */
+        v.prev = NULL;
+        restassign(ls, &v, 1);
+    } else {  /* stat -> func */
+        Instruction *inst;
+        check_condition(ls, v.v.k == VCALL, "syntax error");
+        inst = &getinstruction(fs, &v.v);
+        SETARG_C(*inst, 1);  /* call statement uses no results */
+    }
+}
+
+
+static void retstat(LexState *ls) {
+    /* stat -> RETURN [explist] [';'] */
+    FuncState *fs = ls->fs;
+    expdesc e;
+    int nret;  /* number of values being returned */
+    int first = luaY_nvarstack(fs);  /* first slot to be returned */
+    if (block_follow(ls, 1) || ls->t.token == ';')
+        nret = 0;  /* return no values */
+    else {
+        nret = explist(ls, &e);  /* optional return values */
+        if (hasmultret(e.k)) {
+            luaK_setmultret(fs, &e);
+            if (e.k == VCALL && nret == 1 && !fs->bl->insidetbc) {  /* tail call? */
+                SET_OPCODE(getinstruction(fs, &e), OP_TAILCALL);
+                lua_assert(GETARG_A(getinstruction(fs, &e)) == luaY_nvarstack(fs));
+            }
+            nret = LUA_MULTRET;  /* return all values */
+        } else {
+            if (nret == 1)  /* only one single value? */
+                first = luaK_exp2anyreg(fs, &e);  /* can use original slot */
+            else {  /* values must go to the top of the stack */
+                luaK_exp2nextreg(fs, &e);
+                lua_assert(nret == fs->freereg - first);
+            }
+        }
+    }
+    luaK_ret(fs, first, nret);
+    testnext(ls, ';');  /* skip optional semicolon */
+}
+
+
+/*
+** try-catch-finally 语句解析
+** 语法: try statlist [catch[(name)] statlist] [finally statlist] end
+**
+** 实现原理：
+** 将 try-catch-finally 转换为等价的 pcall 调用：
+**   local __ok__, __err__ = pcall(function() try_block end)
+**   if not __ok__ then
+**     local e = __err__
+**     catch_block
+**   end
+**   finally_block
+**
+** 参数：
+**   ls - 词法状态
+**   line - try 关键字所在行号
+*/
+static void trystat(LexState *ls, int line) {
+    FuncState *fs = ls->fs;
+    BlockCnt bl;
+    int base;
+    expdesc pcall_func, closure_exp, ok_var, err_var;
+    int ok_reg, err_reg;
+    TString *err_name = NULL;
+
+    luaX_next(ls);  /* skip TRY */
+
+    /* 进入外层 block */
+    enterblock(fs, &bl, 0);
+
+    /* 创建两个局部变量 __ok__ 和 __err__ */
+    new_localvarliteral(ls, "__try_ok__");
+    new_localvarliteral(ls, "__try_err__");
+    adjustlocalvars(ls, 2);
+    ok_reg = fs->nactvar - 2;
+    err_reg = fs->nactvar - 1;
+
+    /* 获取 pcall 全局函数 */
+    singlevaraux(fs, luaS_newliteral(ls->L, "pcall"), &pcall_func, 1);
+    if (pcall_func.k == VVOID) {
+        expdesc key;
+        singlevaraux(fs, ls->envn, &pcall_func, 1);
+        codestring(&key, luaS_newliteral(ls->L, "pcall"));
+        luaK_indexed(fs, &pcall_func, &key);
+    }
+    luaK_exp2nextreg(fs, &pcall_func);
+    base = pcall_func.u.info;
+
+    /* 创建闭包：function() try_block end */
+    {
+        FuncState new_fs;
+        BlockCnt new_bl;
+        new_fs.f = addprototype(ls);
+        new_fs.f->linedefined = line;
+        open_func(ls, &new_fs, &new_bl);
+
+        /* 解析 try 块直到遇到 catch/finally/end */
+        while (ls->t.token != TK_CATCH &&
+               ls->t.token != TK_FINALLY &&
+               ls->t.token != TK_END &&
+               ls->t.token != TK_EOS) {
+            statement(ls);
+            if (ls->t.token == TK_RETURN) {
+                statement(ls);
+                break;
+            }
+        }
+
+        new_fs.f->lastlinedefined = ls->linenumber;
+        codeclosure(ls, &closure_exp);
+        close_func(ls);
+    }
+
+    /* 将闭包放入下一个寄存器 */
+    luaK_exp2nextreg(fs, &closure_exp);
+
+    /* 调用 pcall(closure)，返回 ok, err */
+    luaK_codeABC(fs, OP_CALL, base, 2, 3);  /* 1个参数，2个返回值 */
+    fs->freereg = base + 2;
+
+    /* 将结果存储到局部变量 */
+    init_exp(&ok_var, VLOCAL, reglevel(fs, ok_reg));
+    init_exp(&err_var, VLOCAL, reglevel(fs, err_reg));
+    {
+        expdesc result;
+        init_exp(&result, VNONRELOC, base);
+        luaK_storevar(fs, &ok_var, &result);
+        init_exp(&result, VNONRELOC, base + 1);
+        luaK_storevar(fs, &err_var, &result);
+    }
+
+    /* 解析 catch 块 */
+    if (ls->t.token == TK_CATCH) {
+        expdesc cond;
+        BlockCnt catch_bl;
+        int jt;
+
+        luaX_next(ls);  /* skip CATCH */
+
+        /* 必须紧跟 '(' */
+        if (ls->t.token != '(')
+            luaX_syntaxerror(ls, "'(' expected after 'catch'");
+        luaX_next(ls);  /* skip '(' */
+
+        /* 括号内必须有一个标识符作为错误变量 */
+        if (ls->t.token != TK_NAME)
+            error_expected(ls, TK_NAME);
+        TString *err_name = str_checkname(ls);  /* 消耗标识符 */
+
+        /* 必须紧跟 ')' */
+        if (ls->t.token != ')')
+            error_expected(ls, ')');
+        luaX_next(ls);  /* skip ')' */
+
+        /* 生成条件跳转：如果 __ok__ 为真则跳过 catch 块 */
+        init_exp(&cond, VLOCAL, reglevel(fs, ok_reg));
+        luaK_exp2anyreg(fs, &cond);
+        luaK_goiffalse(fs, &cond);
+        jt = cond.t;
+
+        /* 进入 catch 块 */
+        enterblock(fs, &catch_bl, 0);
+
+        /* 创建局部变量（错误变量）并初始化为 __err__ 的值 */
+        new_localvar(ls, err_name);
+        adjustlocalvars(ls, 1);
+        {
+            expdesc err_val;
+            init_exp(&err_val, VLOCAL, reglevel(fs, err_reg));
+            luaK_exp2nextreg(fs, &err_val);
+        }
+
+        /* 解析 catch 块内的语句 */
+        while (ls->t.token != TK_FINALLY &&
+               ls->t.token != TK_END &&
+               ls->t.token != TK_EOS) {
+            statement(ls);
+            if (ls->t.token == TK_RETURN) {
+                statement(ls);
+                break;
+            }
+        }
+
+        leaveblock(fs);
+        luaK_patchtohere(fs, jt);  /* 真跳转跳到这里（跳过 catch） */
+    }
+
+    /* 解析 finally 块 */
+    if (ls->t.token == TK_FINALLY) {
+        luaX_next(ls);  /* skip FINALLY */
+
+        /* finally 块无条件执行 */
+        while (ls->t.token != TK_END && ls->t.token != TK_EOS) {
+            statement(ls);
+            if (ls->t.token == TK_RETURN) {
+                statement(ls);
+                break;
+            }
+        }
+    }
+
+    check_match(ls, TK_END, TK_TRY, line);
+    leaveblock(fs);
+}
+
+/*
+** 处理 defer 语句
+** 语法: defer block end
+*/
+static void deferstat(LexState *ls, int line) {
+    /* defer stat -> DEFER block END */
+    luaX_next(ls);  /* skip DEFER */
+
+    /* 创建新函数原型以包含延迟块 */
+    FuncState *parent_fs = ls->fs;
+    FuncState new_fs;
+    BlockCnt bl;
+    expdesc closure;
+
+    new_fs.f = addprototype(ls);
+    new_fs.f->linedefined = line;
+    open_func(ls, &new_fs, &bl);
+
+    /* 解析块（block），块以 END 结束 */
+    block(ls);
+    check_match(ls, TK_END, TK_DEFER, line);
+
+    new_fs.f->lastlinedefined = ls->linenumber;
+    codeclosure(ls, &closure);  /* 生成闭包指令，结果在 closure 中 */
+    close_func(ls);  /* 关闭新函数，恢复 ls->fs 为 parent_fs */
+
+    /* 回到父函数，生成调用 defer(closure) 的代码 */
+    FuncState *fs = parent_fs;
+
+    /* 获取全局函数 defer */
+    expdesc defer_func;
+    singlevaraux(fs, luaS_newliteral(ls->L, "defer"), &defer_func, 1);
+    if (defer_func.k == VVOID) {
+        /* 如果未找到，从环境获取 */
+        expdesc key;
+        singlevaraux(fs, ls->envn, &defer_func, 1);
+        codestring(&key, luaS_newliteral(ls->L, "defer"));
+        luaK_indexed(fs, &defer_func, &key);
+    }
+    luaK_exp2nextreg(fs, &defer_func);
+    int base = defer_func.u.info;
+
+    /* 将闭包放入下一个寄存器 */
+    luaK_exp2nextreg(fs, &closure);
+
+    /* 调用 defer(closure) */
+    luaK_codeABC(fs, OP_CALL, base, 2, 1);  /* 1个参数，0个结果（C=1） */
+    luaK_fixline(fs, line);
+
+    /* 释放临时寄存器 */
+    fs->freereg = base;
+}
+
+static void statement(LexState *ls) {
+    int line = ls->linenumber;  /* may be needed for error messages */
+    enterlevel(ls);
+    switch (ls->t.token) {
+        case ';': {  /* stat -> ';' (empty statement) */
+            luaX_next(ls);  /* skip ';' */
+            break;
+        }
+        case TK_WHEN: {  /* stat -> ifstat */
+            whenstat(ls, line);
+            break;
+        }
+        case TK_IF: {  /* stat -> ifstat */
+            /* 使用原生的 Lua if 语法，移除 C 风格支持 */
+            ifstat(ls, line);
+            break;
+        }
+        case TK_SWITCH: {
+            switchstat(ls, line);
+            break;
+        }
+        case TK_WHILE: {  /* stat -> whilestat */
+            whilestat(ls, line);
+            break;
+        }
+        case TK_DO: {  /* stat -> DO block END */
+            luaX_next(ls);  /* skip DO */
+            block(ls);
+            check_match(ls, TK_END, TK_DO, line);
+            break;
+        }
+        case TK_FOR: {  /* stat -> forstat */
+            forstat(ls, line);
+            break;
+        }
+        case TK_REPEAT: {  /* stat -> repeatstat */
+            repeatstat(ls, line);
+            break;
+        }
+        case TK_FUNCTION: {  /* stat -> funcstat */
+            funcstat(ls, line);
+            break;
+        }
+        case TK_LOCAL: {  /* stat -> localstat */
+            luaX_next(ls);  /* skip LOCAL */
+            if (testnext(ls, TK_FUNCTION))  /* local function? */
+                localfunc(ls);
+            else
+                localstat(ls);
+            break;
+        }
+        case TK_CONST: {  /* stat -> conststat */
+            luaX_next(ls);  /* skip CONST */
+            if (testnext(ls, TK_FUNCTION))  /* const function? */
+                luaK_semerror(ls, "function cannot be declared as const");
+            else
+                localstat(ls);
+            break;
+        }
+        case TK_GLOBAL: {  /* stat -> globalstatfunc */
+            globalstatfunc(ls, line);
+            break;
+        }
+        case TK_DBCOLON: {  /* stat -> label */
+            TString *name;
+            luaX_next(ls);  /* 跳过第一个 '::' */
+
+            /* 允许保留字作为标签名 */
+            if (ls->t.token == TK_NAME) {
+                name = str_checkname(ls);
+            } else if (ls->t.token >= FIRST_RESERVED && ls->t.token < TK_EOS) {
+                const char *tokenstr = luaX_tokens[ls->t.token - FIRST_RESERVED];
+                name = luaX_newstring(ls, tokenstr, strlen(tokenstr));
+                luaX_next(ls);  /* 消耗这个 token */
+            } else {
+                error_expected(ls, TK_NAME);
+            }
+
+            checknext(ls, TK_DBCOLON);  /* 跳过第二个 '::' */
+            while (ls->t.token == ';' || ls->t.token == TK_DBCOLON)
+                statement(ls);  /* 跳过其他空语句 */
+            checkrepeated(ls, name);  /* 检查重复标签 */
+            createlabel(ls, name, line, block_follow(ls, 0));
+            break;
+        }
+        case TK_RETURN: {  /* stat -> retstat */
+            luaX_next(ls);  /* skip RETURN */
+            retstat(ls);
+            break;
+        }
+        case TK_CONTINUE:
+        case TK_BREAK: {  /* stat -> breakstat */
+            breakstat(ls);
+            if (!block_follow(ls, 1)) {
+                luaX_syntaxerror(ls, "break or continue is unreachable statement");
+            }
+            break;
+        }
+        case TK_GOTO: {  /* stat -> 'goto' NAME */
+            luaX_next(ls);  /* skip 'goto' */
+            gotostat(ls);
+            break;
+        }
+        case TK_TRY: {  /* 添加 try-catch-finally 语句 */
+            trystat(ls, line);
+            break;
+        }
+        case TK_DEFER: {
+            deferstat(ls, line);
+            break;
+        }
+
+#if LUA_COMPAT_GLOBAL
+            case TK_NAME: {
+      /* compatibility code to parse global keyword when "global"
+         is not reserved */
+      if (ls->t.seminfo.ts == ls->glbn) {  /* current = "global"? */
+        int lk = luaX_lookahead(ls);
+        if (lk == '<' || lk == TK_NAME || lk == '*' || lk == TK_FUNCTION) {
+          /* 'global <attrib>' or 'global name' or 'global *' or
+             'global function' */
+          globalstatfunc(ls, line);
+          break;
+        }
+      }  /* else... */
+    }
+#endif
+        default: {  /* stat -> func | assignment */
+            exprstat(ls);
+            break;
+        }
+    }
+    lua_assert(ls->fs->f->maxstacksize >= ls->fs->freereg &&
+               ls->fs->freereg >= luaY_nvarstack(ls->fs));
+    ls->fs->freereg = luaY_nvarstack(ls->fs);  /* free registers */
+    leavelevel(ls);
+}
+
+/*
+** compiles the main function, which is a regular vararg function with an
+** upvalue named LUA_ENV
+*/
+static void mainfunc(LexState *ls, FuncState *fs) {
+    BlockCnt bl;
+    Upvaldesc *env;
+    open_func(ls, fs, &bl);
+    setvararg(fs, 0);  /* main function is always declared vararg */
+    env = allocupvalue(fs);  /* ...set environment upvalue */
+    env->instack = 1;
+    env->idx = 0;
+    env->kind = VDKREG;
+    env->name = ls->envn;
+    luaC_objbarrier(ls->L, fs->f, env->name);
+    luaX_next(ls);  /* read first token */
+    if (testtoken(ls, '{'))
+        retstat(ls);
+    else {
+        statlist(ls);  /* parse main body */
+    }
+    check(ls, TK_EOS);
+    close_func(ls);
+}
+
+
+LClosure *luaY_parser(lua_State *L, ZIO *z, Table *anchor, Mbuffer *buff,
+                      Dyndata *dyd, const char *name, int firstchar) {
+    LexState lexstate;
+    FuncState funcstate;
+    LClosure *cl;
+    lexstate.h = anchor;  /* table for scanner */
+    cl = luaF_newLclosure(L, 1);  /* create main closure */
+    luaD_anchorobj(L, anchor, obj2gco(cl));  /* anchor it in scanner table */
+    funcstate.f = cl->p = luaF_newproto(L);
+    luaC_objbarrier(L, cl, cl->p);
+    funcstate.f->source = luaS_new(L, name);  /* create and anchor TString */
+    luaC_objbarrier(L, funcstate.f, funcstate.f->source);
+    lexstate.buff = buff;
+    lexstate.dyd = dyd;
+    lexstate.curpos = 0;
+    lexstate.tokpos = 0;
+    dyd->actvar.n = dyd->gt.n = dyd->label.n = 0;
+    luaX_setinput(L, &lexstate, z, funcstate.f->source, firstchar);
+    mainfunc(&lexstate, &funcstate);
+    lua_assert(!funcstate.prev && funcstate.nups == 1 && !lexstate.fs);
+    /* all scopes should be correctly finished */
+    lua_assert(dyd->actvar.n == 0 && dyd->gt.n == 0 && dyd->label.n == 0);
+    return cl;
+}

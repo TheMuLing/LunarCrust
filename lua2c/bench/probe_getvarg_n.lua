@@ -1,0 +1,3 @@
+local a = "n"
+local n = ...
+return n, a

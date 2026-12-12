@@ -1,0 +1,32 @@
+# 构建产物
+build/
+build-*/
+*.o
+*.a
+*.so
+*.exe
+*.dylib
+
+# 生成物
+*.bin
+app.c
+app_protos.h
+app_tu_*.c
+l2c_vstr.h
+l2c_scrubnames.h
+l2c_seed_gen.h
+fork_scrub_gen.h
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# 本地笔记与临时
+.scratch*/
+*.log
+*.bak
+*.bak_*
